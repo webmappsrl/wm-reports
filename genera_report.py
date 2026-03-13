@@ -18,6 +18,7 @@ import jwt
 import time
 import json
 import os
+import argparse
 import requests
 import io
 import gzip
@@ -42,7 +43,61 @@ ASC = {
     # 1/1F = first download (paid/free), 1T = redownload.
     "allowed_product_types": {"1", "1F", "1T"},
     # Lascia vuoto {} per auto-scoperta da App Store Connect.
-    "apps": {}
+    "apps": {},
+    # Endpoint extra App Store Connect da salvare in cache raw JSON.
+    # Nota: alcuni endpoint potrebbero non essere disponibili in base ai permessi.
+    "extra_endpoints": [
+        {
+            "name": "apps",
+            "path": "/v1/apps",
+            "params": {"limit": 200, "fields[apps]": "name,bundleId,sku,primaryLocale"},
+            "paginated": True,
+        },
+        {
+            "name": "users",
+            "path": "/v1/users",
+            "params": {"limit": 200},
+            "paginated": True,
+        },
+    ],
+    "extra_app_endpoints": [
+        {
+            "name": "appInfos",
+            "path": "/v1/apps/{app_id}/appInfos",
+            "params": {"limit": 200},
+            "paginated": True,
+        },
+        {
+            "name": "appStoreVersions",
+            "path": "/v1/apps/{app_id}/appStoreVersions",
+            "params": {"limit": 200},
+            "paginated": True,
+        },
+        {
+            "name": "customerReviews",
+            "path": "/v1/apps/{app_id}/customerReviews",
+            "params": {"limit": 200},
+            "paginated": True,
+        },
+        {
+            "name": "betaGroups",
+            "path": "/v1/apps/{app_id}/betaGroups",
+            "params": {"limit": 200},
+            "paginated": True,
+        },
+        {
+            "name": "betaAppLocalizations",
+            "path": "/v1/apps/{app_id}/betaAppLocalizations",
+            "params": {"limit": 200},
+            "paginated": True,
+        },
+        {
+            "name": "preReleaseVersions",
+            "path": "/v1/apps/{app_id}/preReleaseVersions",
+            "params": {"limit": 200},
+            "paginated": True,
+        },
+    ],
 }
 
 GPLAY = {
@@ -61,6 +116,30 @@ GPLAY = {
         # ITINERA ROMANICA+: usa la regola standard basata su Daily User Installs.
         "it.webmapp.ir": "sum_metric",
     },
+    # Endpoint extra Google Play da salvare in cache raw JSON.
+    # Nota: alcuni endpoint richiedono permessi specifici lato Play Console.
+    "extra_androidpublisher_endpoints": [
+        {
+            "name": "reviews",
+            "enabled": True,
+            "path": "/androidpublisher/v3/applications/{package}/reviews",
+            "params": {"maxResults": 100},
+            "page_token_param": "token",
+            "next_page_field": "tokenPagination.nextPageToken",
+            "item_field": "reviews",
+        },
+    ],
+    "extra_play_reporting_endpoints": [
+        {
+            "name": "anomalies",
+            "enabled": True,
+            "path": "/v1beta1/apps/{package}/anomalies",
+            "params": {"pageSize": 100},
+            "page_token_param": "pageToken",
+            "next_page_field": "nextPageToken",
+            "item_field": "anomalies",
+        },
+    ],
     # Fallback manuale se developer_account_id è vuoto.
     "packages": {
         "it.webmapp.sicai":               "Mappa Digitale Sentiero Italia",
@@ -77,6 +156,10 @@ GPLAY = {
 
 # Numero di quarter storici da mostrare (incluso il corrente)
 N_QUARTERS = 4
+# Se True, scarica anche endpoint extra iOS/Google e salva raw JSON.
+FETCH_EXTRA_APIS = True
+# TTL cache endpoint extra API raw (ore). Evita riscarichi inutili.
+EXTRA_API_CACHE_TTL_HOURS = 24
 
 # ═══════════════════════════════════════════════════════════
 # COSTANTI DI STILE
@@ -124,6 +207,231 @@ def _fmt(n):
     if not n:
         return "–"
     return f"{n:,}".replace(",", ".")
+
+
+def _safe_name(value):
+    s = str(value or "").strip()
+    if not s:
+        return "unknown"
+    return "".join(c if c.isalnum() or c in ("-", "_", ".") else "_" for c in s)
+
+
+def _read_nested(data, dotted_path):
+    cur = data
+    for part in dotted_path.split("."):
+        if not isinstance(cur, dict):
+            return None
+        cur = cur.get(part)
+        if cur is None:
+            return None
+    return cur
+
+
+def _write_json(path, payload):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(payload, f, indent=2, ensure_ascii=False)
+
+
+def _load_cached_payload(path, ttl_hours=EXTRA_API_CACHE_TTL_HOURS):
+    if not os.path.exists(path):
+        return None
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            payload = json.load(f)
+    except Exception:
+        return None
+    fetched_at = payload.get("fetched_at")
+    if not fetched_at:
+        return payload
+    try:
+        age_hours = (datetime.now() - datetime.fromisoformat(fetched_at)).total_seconds() / 3600.0
+    except Exception:
+        return None
+    if age_hours <= float(ttl_hours):
+        return payload
+    return None
+
+
+def _result_count(res):
+    if isinstance(res.get("data"), list):
+        return len(res["data"])
+    if isinstance(res.get("items"), list):
+        return len(res["items"])
+    return 0
+
+
+def _configured_endpoint_names():
+    names = set()
+    for spec in ASC.get("extra_endpoints", []):
+        if (spec or {}).get("enabled", True) is False:
+            continue
+        name = (spec or {}).get("name")
+        if name:
+            names.add(str(name))
+    for spec in ASC.get("extra_app_endpoints", []):
+        if (spec or {}).get("enabled", True) is False:
+            continue
+        name = (spec or {}).get("name")
+        if name:
+            names.add(str(name))
+    for spec in GPLAY.get("extra_androidpublisher_endpoints", []):
+        if (spec or {}).get("enabled", True) is False:
+            continue
+        name = (spec or {}).get("name")
+        if name:
+            names.add(str(name))
+    for spec in GPLAY.get("extra_play_reporting_endpoints", []):
+        if (spec or {}).get("enabled", True) is False:
+            continue
+        name = (spec or {}).get("name")
+        if name:
+            names.add(str(name))
+    return names
+
+
+def build_api_raw_index():
+    """Costruisce un indice dei payload raw salvati in cache/api_raw."""
+    index = {
+        "generated_at": datetime.now().isoformat(),
+        "root": API_RAW_CACHE_DIR,
+        "stats": {
+            "total_files": 0,
+            "ok_files": 0,
+            "ko_files": 0,
+            "stale_files": 0,
+            "ios_files": 0,
+            "google_files": 0,
+        },
+        "files": [],
+    }
+    if not os.path.exists(API_RAW_CACHE_DIR):
+        return index
+
+    enabled_names = _configured_endpoint_names()
+
+    for root, _, files in os.walk(API_RAW_CACHE_DIR):
+        for fn in files:
+            if not fn.lower().endswith(".json") or fn == "index.json":
+                continue
+            full_path = os.path.join(root, fn)
+            rel_path = os.path.relpath(full_path, API_RAW_CACHE_DIR)
+            entry = {"path": rel_path}
+            index["stats"]["total_files"] += 1
+            if rel_path.startswith("ios" + os.sep):
+                index["stats"]["ios_files"] += 1
+            if rel_path.startswith("google" + os.sep):
+                index["stats"]["google_files"] += 1
+
+            try:
+                with open(full_path, "r", encoding="utf-8") as f:
+                    payload = json.load(f)
+                result = payload.get("result", {}) if isinstance(payload, dict) else {}
+                ep_name = ((payload.get("endpoint") or {}).get("name")
+                           if isinstance(payload, dict) else None)
+                is_stale = False
+                # Legacy: endpoint ora per-app, vecchi file globali da ignorare.
+                if rel_path in {"ios/appInfos.json", "ios/appStoreVersions.json"}:
+                    entry["stale"] = True
+                    entry["endpoint"] = ep_name or os.path.basename(rel_path).replace(".json", "")
+                    is_stale = True
+                    index["stats"]["stale_files"] += 1
+                if ep_name and ep_name not in enabled_names:
+                    entry["stale"] = True
+                    entry["endpoint"] = ep_name
+                    is_stale = True
+                    index["stats"]["stale_files"] += 1
+                if isinstance(result, dict):
+                    ok = bool(result.get("ok", True))
+                    entry["ok"] = ok
+                    entry["status"] = result.get("status")
+                    if isinstance(result.get("data"), list):
+                        entry["count"] = len(result["data"])
+                    elif isinstance(result.get("items"), list):
+                        entry["count"] = len(result["items"])
+                    if not is_stale:
+                        if ok:
+                            index["stats"]["ok_files"] += 1
+                        else:
+                            index["stats"]["ko_files"] += 1
+                else:
+                    entry["ok"] = True
+                    if not is_stale:
+                        index["stats"]["ok_files"] += 1
+            except Exception as e:
+                entry["ok"] = False
+                entry["error"] = str(e)
+                index["stats"]["ko_files"] += 1
+            index["files"].append(entry)
+
+    index["files"].sort(key=lambda x: x["path"])
+    return index
+
+
+def build_api_raw_coverage_markdown(index):
+    """Genera un riepilogo markdown coverage endpoint raw API."""
+    stats = index.get("stats", {})
+    lines = [
+        "# API Raw Coverage",
+        "",
+        f"- Generated at: {index.get('generated_at', 'n/a')}",
+        f"- Total files: {stats.get('total_files', 0)}",
+        f"- OK files: {stats.get('ok_files', 0)}",
+        f"- KO files: {stats.get('ko_files', 0)}",
+        f"- Stale files: {stats.get('stale_files', 0)}",
+        "",
+        "## Endpoint Coverage",
+        "",
+        "| Endpoint | Total | OK | KO |",
+        "|---|---:|---:|---:|",
+    ]
+    coverage = {}
+    for f in index.get("files", []):
+        if f.get("stale"):
+            continue
+        ep = f.get("endpoint")
+        if not ep:
+            ep = os.path.basename(f.get("path", "")).replace(".json", "")
+        c = coverage.setdefault(ep, {"tot": 0, "ok": 0, "ko": 0})
+        c["tot"] += 1
+        if f.get("ok") is False:
+            c["ko"] += 1
+        else:
+            c["ok"] += 1
+    for ep in sorted(coverage):
+        c = coverage[ep]
+        lines.append(f"| {ep} | {c['tot']} | {c['ok']} | {c['ko']} |")
+
+    ko_paths = [f for f in index.get("files", []) if (not f.get("stale")) and f.get("ok") is False]
+    lines.append("")
+    lines.append("## KO Active Files")
+    lines.append("")
+    if not ko_paths:
+        lines.append("- Nessun KO attivo.")
+    else:
+        for f in ko_paths[:200]:
+            lines.append(f"- `{f.get('path')}` (status={f.get('status')})")
+        if len(ko_paths) > 200:
+            lines.append(f"- ... altri {len(ko_paths)-200} KO non mostrati")
+    lines.append("")
+    return "\n".join(lines)
+
+
+def cleanup_stale_raw_files(index):
+    """Elimina file raw marcati come stale dall'indice."""
+    removed = 0
+    failed = 0
+    for f in index.get("files", []):
+        if not f.get("stale"):
+            continue
+        full = os.path.join(API_RAW_CACHE_DIR, f.get("path", ""))
+        try:
+            if os.path.exists(full):
+                os.remove(full)
+                removed += 1
+        except Exception:
+            failed += 1
+    return {"removed": removed, "failed": failed}
 
 
 # ═══════════════════════════════════════════════════════════
@@ -304,6 +612,122 @@ def fetch_ios_data(quarters):
     return results
 
 
+def _fetch_asc_paginated(token, path, params=None, paginated=True):
+    headers = {"Authorization": f"Bearer {token}"}
+    base = "https://api.appstoreconnect.apple.com"
+    url = f"{base}{path}"
+    out = []
+    first = True
+    while url:
+        req_params = params if first else {}
+        first = False
+        r = requests.get(url, headers=headers, params=req_params)
+        if not r.ok:
+            return {"ok": False, "status": r.status_code, "error": r.text[:500], "data": out}
+        body = r.json()
+        out.extend(body.get("data", []))
+        if not paginated:
+            return {"ok": True, "status": r.status_code, "data": out, "included": body.get("included", [])}
+        url = body.get("links", {}).get("next")
+        time.sleep(0.1)
+    return {"ok": True, "status": 200, "data": out}
+
+
+def fetch_ios_extra_data(ios_data):
+    """Scarica endpoint iOS extra e salva raw JSON in cache/api_raw/ios."""
+    print("\n🍎 Endpoint extra iOS...")
+    os.makedirs(IOS_API_RAW_CACHE_DIR, exist_ok=True)
+    token = get_asc_token()
+    summary = {"global": {}, "per_app": {}}
+    cached_hits = 0
+    downloaded = 0
+
+    for spec in ASC.get("extra_endpoints", []):
+        if spec.get("enabled", True) is False:
+            continue
+        name = spec.get("name", "endpoint")
+        local_path = _ios_api_local_path(name)
+        payload = _load_cached_payload(local_path)
+        if payload is None:
+            res = _fetch_asc_paginated(
+                token=token,
+                path=spec.get("path", ""),
+                params=spec.get("params", {}),
+                paginated=bool(spec.get("paginated", True)),
+            )
+            payload = {
+                "fetched_at": datetime.now().isoformat(),
+                "endpoint": spec,
+                "result": res,
+            }
+            _write_json(local_path, payload)
+            downloaded += 1
+        else:
+            res = payload.get("result", {})
+            cached_hits += 1
+        summary["global"][name] = {
+            "ok": bool(res.get("ok")),
+            "count": _result_count(res),
+            "status": res.get("status"),
+        }
+        status = "OK" if res.get("ok") else "KO"
+        print(f"   {name}: {status} ({summary['global'][name]['count']} record)")
+
+    app_ids = sorted(ios_data.keys())
+    for app_id in app_ids:
+        summary["per_app"][app_id] = {}
+        for spec in ASC.get("extra_app_endpoints", []):
+            if spec.get("enabled", True) is False:
+                continue
+            name = spec.get("name", "endpoint")
+            local_path = _ios_app_api_local_path(app_id, name)
+            payload = _load_cached_payload(local_path)
+            if payload is None:
+                path = (spec.get("path", "") or "").format(app_id=app_id)
+                res = _fetch_asc_paginated(
+                    token=token,
+                    path=path,
+                    params=spec.get("params", {}),
+                    paginated=bool(spec.get("paginated", True)),
+                )
+                payload = {
+                    "fetched_at": datetime.now().isoformat(),
+                    "app_id": app_id,
+                    "endpoint": spec,
+                    "result": res,
+                }
+                _write_json(local_path, payload)
+                downloaded += 1
+            else:
+                res = payload.get("result", {})
+                cached_hits += 1
+            summary["per_app"][app_id][name] = {
+                "ok": bool(res.get("ok")),
+                "count": _result_count(res),
+                "status": res.get("status"),
+            }
+        time.sleep(0.05)
+    print(f"   cache extra iOS: da cache={cached_hits}, scaricati={downloaded}")
+    return summary
+
+
+def discover_ios_apps_only():
+    """Scopre app iOS senza scaricare i Sales Reports mensili."""
+    token = get_asc_token()
+    apps = ASC.get("apps") or {}
+    if not apps:
+        apps = fetch_all_asc_apps(token)
+    results = {}
+    for app_id, info in apps.items():
+        results[str(app_id)] = {
+            "name": info.get("name", str(app_id)),
+            "bundle_id": info.get("bundle_id", ""),
+            "platform": "iOS",
+            "downloads": {},
+        }
+    return results
+
+
 # ═══════════════════════════════════════════════════════════
 # FETCH GOOGLE PLAY
 # ═══════════════════════════════════════════════════════════
@@ -332,6 +756,9 @@ def fetch_all_android_packages(creds):
 
 CSV_CACHE_DIR = os.path.join("cache", "csv_cache")
 IOS_SALES_CACHE_DIR = os.path.join("cache", "ios_sales_cache")
+API_RAW_CACHE_DIR = os.path.join("cache", "api_raw")
+IOS_API_RAW_CACHE_DIR = os.path.join(API_RAW_CACHE_DIR, "ios")
+GPLAY_API_RAW_CACHE_DIR = os.path.join(API_RAW_CACHE_DIR, "google")
 
 
 def _csv_local_path(pkg, year, month):
@@ -340,6 +767,28 @@ def _csv_local_path(pkg, year, month):
 
 def _ios_sales_local_path(year, month):
     return os.path.join(IOS_SALES_CACHE_DIR, f"sales_{year}{month:02d}_summary.tsv")
+
+
+def _ios_api_local_path(endpoint_name):
+    return os.path.join(IOS_API_RAW_CACHE_DIR, f"{_safe_name(endpoint_name)}.json")
+
+
+def _ios_app_api_local_path(app_id, endpoint_name):
+    return os.path.join(
+        IOS_API_RAW_CACHE_DIR,
+        "apps",
+        _safe_name(app_id),
+        f"{_safe_name(endpoint_name)}.json"
+    )
+
+
+def _gplay_api_local_path(package, endpoint_name):
+    return os.path.join(
+        GPLAY_API_RAW_CACHE_DIR,
+        "apps",
+        _safe_name(package),
+        f"{_safe_name(endpoint_name)}.json"
+    )
 
 
 def fetch_android_downloads_by_quarter(packages, quarters):
@@ -505,6 +954,214 @@ def fetch_android_data(quarters):
         status = _fmt(total) if total else "nessun dato GCS"
         print(f"   {name}: {status}")
 
+    return results
+
+
+def _get_google_access_token(scopes):
+    try:
+        from google.oauth2 import service_account
+        from google.auth.transport.requests import Request as GoogleAuthRequest
+    except ImportError as e:
+        raise RuntimeError(f"Dipendenze Google mancanti: {e}")
+
+    creds = service_account.Credentials.from_service_account_file(
+        GPLAY["credentials_file"],
+        scopes=scopes,
+    )
+    creds.refresh(GoogleAuthRequest())
+    return creds.token
+
+
+def _fetch_google_paginated(base_url, path, token, params=None,
+                            page_token_param=None, next_page_field=None,
+                            item_field=None):
+    headers = {"Authorization": f"Bearer {token}"}
+    out_items = []
+    req_params = dict(params or {})
+    page_token = None
+    page_num = 0
+
+    while True:
+        if page_token and page_token_param:
+            req_params[page_token_param] = page_token
+        r = requests.get(f"{base_url}{path}", headers=headers, params=req_params)
+        if not r.ok:
+            return {
+                "ok": False,
+                "status": r.status_code,
+                "error": r.text[:500],
+                "items": out_items,
+            }
+        body = r.json()
+        if item_field:
+            items = _read_nested(body, item_field)
+        else:
+            items = body.get("reviews")
+            if items is None:
+                items = body.get("anomalies")
+            if items is None:
+                items = body.get("data")
+            if items is None:
+                # fallback: prova a individuare il primo campo lista
+                for _, value in body.items():
+                    if isinstance(value, list):
+                        items = value
+                        break
+        if items is None:
+            items = []
+        if isinstance(items, list):
+            out_items.extend(items)
+
+        if not page_token_param or not next_page_field:
+            return {"ok": True, "status": r.status_code, "items": out_items, "raw": body}
+
+        page_token = _read_nested(body, next_page_field)
+        page_num += 1
+        if not page_token or page_num > 20:
+            return {"ok": True, "status": r.status_code, "items": out_items, "raw": body}
+        time.sleep(0.1)
+
+
+def fetch_google_extra_data(android_data):
+    """Scarica endpoint Google extra e salva raw JSON in cache/api_raw/google."""
+    print("\n🤖 Endpoint extra Google...")
+    os.makedirs(GPLAY_API_RAW_CACHE_DIR, exist_ok=True)
+    packages = sorted(android_data.keys())
+    summary = {"androidpublisher": {}, "play_reporting": {}}
+    cached_hits = 0
+    downloaded = 0
+
+    try:
+        token_publisher = _get_google_access_token(
+            ["https://www.googleapis.com/auth/androidpublisher"]
+        )
+    except Exception as e:
+        print(f"   androidpublisher token KO: {e}")
+        token_publisher = None
+
+    try:
+        token_reporting = _get_google_access_token(
+            ["https://www.googleapis.com/auth/playdeveloperreporting"]
+        )
+    except Exception as e:
+        print(f"   playdeveloperreporting token KO: {e}")
+        token_reporting = None
+
+    if token_publisher:
+        base_url = "https://androidpublisher.googleapis.com"
+        for pkg in packages:
+            summary["androidpublisher"][pkg] = {}
+            for spec in GPLAY.get("extra_androidpublisher_endpoints", []):
+                if spec.get("enabled", True) is False:
+                    continue
+                name = spec.get("name", "endpoint")
+                local_path = _gplay_api_local_path(pkg, f"androidpublisher_{name}")
+                payload = _load_cached_payload(local_path)
+                if payload is None:
+                    path = (spec.get("path", "") or "").format(package=pkg)
+                    res = _fetch_google_paginated(
+                        base_url=base_url,
+                        path=path,
+                        token=token_publisher,
+                        params=spec.get("params", {}),
+                        page_token_param=spec.get("page_token_param"),
+                        next_page_field=spec.get("next_page_field"),
+                        item_field=spec.get("item_field"),
+                    )
+                    payload = {
+                        "fetched_at": datetime.now().isoformat(),
+                        "package": pkg,
+                        "endpoint": spec,
+                        "result": res,
+                    }
+                    _write_json(local_path, payload)
+                    downloaded += 1
+                else:
+                    res = payload.get("result", {})
+                    cached_hits += 1
+                summary["androidpublisher"][pkg][name] = {
+                    "ok": bool(res.get("ok")),
+                    "count": _result_count(res),
+                    "status": res.get("status"),
+                }
+            time.sleep(0.05)
+
+    if token_reporting:
+        base_url = "https://playdeveloperreporting.googleapis.com"
+        for pkg in packages:
+            summary["play_reporting"][pkg] = {}
+            for spec in GPLAY.get("extra_play_reporting_endpoints", []):
+                if spec.get("enabled", True) is False:
+                    continue
+                name = spec.get("name", "endpoint")
+                local_path = _gplay_api_local_path(pkg, f"playreporting_{name}")
+                payload = _load_cached_payload(local_path)
+                if payload is None:
+                    path = (spec.get("path", "") or "").format(package=pkg)
+                    res = _fetch_google_paginated(
+                        base_url=base_url,
+                        path=path,
+                        token=token_reporting,
+                        params=spec.get("params", {}),
+                        page_token_param=spec.get("page_token_param"),
+                        next_page_field=spec.get("next_page_field"),
+                        item_field=spec.get("item_field"),
+                    )
+                    payload = {
+                        "fetched_at": datetime.now().isoformat(),
+                        "package": pkg,
+                        "endpoint": spec,
+                        "result": res,
+                    }
+                    _write_json(local_path, payload)
+                    downloaded += 1
+                else:
+                    res = payload.get("result", {})
+                    cached_hits += 1
+                summary["play_reporting"][pkg][name] = {
+                    "ok": bool(res.get("ok")),
+                    "count": _result_count(res),
+                    "status": res.get("status"),
+                }
+            time.sleep(0.05)
+
+    ap_ok = sum(
+        1 for per_pkg in summary["androidpublisher"].values()
+        for info in per_pkg.values() if info.get("ok")
+    )
+    pr_ok = sum(
+        1 for per_pkg in summary["play_reporting"].values()
+        for info in per_pkg.values() if info.get("ok")
+    )
+    print(f"   androidpublisher endpoint OK: {ap_ok}")
+    print(f"   playdeveloperreporting endpoint OK: {pr_ok}")
+    print(f"   cache extra Google: da cache={cached_hits}, scaricati={downloaded}")
+    return summary
+
+
+def discover_android_apps_only():
+    """Scopre package Android senza scaricare i CSV mensili."""
+    packages = None
+    try:
+        from google.oauth2 import service_account
+        creds = service_account.Credentials.from_service_account_file(
+            GPLAY["credentials_file"],
+            scopes=["https://www.googleapis.com/auth/playdeveloperreporting"]
+        )
+        packages = fetch_all_android_packages(creds)
+    except Exception:
+        packages = None
+    if not packages:
+        packages = GPLAY.get("packages") or {}
+
+    results = {}
+    for pkg, name in packages.items():
+        results[pkg] = {
+            "name": name,
+            "package": pkg,
+            "platform": "Android",
+            "downloads": {},
+        }
     return results
 
 
@@ -1076,15 +1733,52 @@ def genera_pdf(ios_data, android_data, quarters, output_path):
 # MAIN
 # ═══════════════════════════════════════════════════════════
 
+def parse_args():
+    parser = argparse.ArgumentParser(description="Generatore report Webmapp")
+    parser.add_argument(
+        "--only-apis",
+        action="store_true",
+        help="Scarica solo tutte le API (senza generare PDF).",
+    )
+    return parser.parse_args()
+
+
 if __name__ == "__main__":
+    args = parse_args()
     print("🚀 Webmapp Mobile App Download Report Generator")
     print("=" * 50)
 
     quarters = get_quarters(N_QUARTERS)
     print(f"\nQuarter coperti: {', '.join(l for _, _, _, l in quarters)}")
 
-    ios_data     = fetch_ios_data(quarters)
-    android_data = fetch_android_data(quarters)
+    if args.only_apis:
+        print("\n🔎 Modalità --only-apis")
+        ios_data = discover_ios_apps_only()
+        android_data = discover_android_apps_only()
+    else:
+        ios_data = fetch_ios_data(quarters)
+        android_data = fetch_android_data(quarters)
+
+    ios_extra = {}
+    android_extra = {}
+    if FETCH_EXTRA_APIS:
+        try:
+            ios_extra = fetch_ios_extra_data(ios_data)
+        except Exception as e:
+            print(f"\n   ⚠️  Endpoint extra iOS non completati: {e}")
+        try:
+            android_extra = fetch_google_extra_data(android_data)
+        except Exception as e:
+            print(f"\n   ⚠️  Endpoint extra Google non completati: {e}")
+
+    raw_index = build_api_raw_index()
+    raw_index_path = os.path.join(API_RAW_CACHE_DIR, "index.json")
+    _write_json(raw_index_path, raw_index)
+    coverage_path = os.path.join(API_RAW_CACHE_DIR, "coverage.md")
+    with open(coverage_path, "w", encoding="utf-8") as f:
+        f.write(build_api_raw_coverage_markdown(raw_index))
+    print(f"\n🧭 Indice raw API aggiornato: {raw_index_path}")
+    print(f"🧾 Coverage: {coverage_path}")
 
     # Salva cache JSON
     cache = {
@@ -1092,6 +1786,9 @@ if __name__ == "__main__":
         "quarters":     [l for _, _, _, l in quarters],
         "ios":          ios_data,
         "android":      android_data,
+        "ios_extra":    ios_extra,
+        "android_extra": android_extra,
+        "api_raw_index": raw_index.get("stats", {}),
     }
     os.makedirs("cache", exist_ok=True)
     cache_path = os.path.join("cache", "data_cache.json")
@@ -1099,7 +1796,10 @@ if __name__ == "__main__":
         json.dump(cache, f, indent=2, ensure_ascii=False)
     print(f"\n💾 Cache salvata in {cache_path}")
 
-    output = f"webmapp_report_{datetime.now().strftime('%Y-%m')}.pdf"
-    print("\n📄 Generazione PDF...")
-    genera_pdf(ios_data, android_data, quarters, output)
-    print("\nFatto! Apri il file:", output)
+    if args.only_apis:
+        print("\nFatto! Modalità --only-apis completata.")
+    else:
+        output = f"webmapp_report_{datetime.now().strftime('%Y-%m')}.pdf"
+        print("\n📄 Generazione PDF...")
+        genera_pdf(ios_data, android_data, quarters, output)
+        print("\nFatto! Apri il file:", output)
