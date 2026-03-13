@@ -36,12 +36,25 @@ All logic lives in `genera_report.py`. No external modules or packages.
 4. **`genera_pdf(...)`** → builds a ReportLab PDF with cover KPIs, stacked bar chart, top-10 horizontal bar, trend lines, and per-app detail table.
 
 ### Caching
-| Data | Cache location | Re-fetch rule |
-|------|---------------|---------------|
-| iOS Sales TSV | `cache/ios_sales_cache/sales_YYYYMM_summary.tsv` | Always re-fetch current month; past months read from disk |
-| Android GCS CSV | `cache/csv_cache/installs_{pkg}_{YYYYMM}_overview.csv` | Same rule |
-| Extra API raw JSON | `cache/api_raw/ios/` and `cache/api_raw/google/` | TTL-based (default 24 h, `EXTRA_API_CACHE_TTL_HOURS`) |
-| Full run snapshot | `cache/data_cache.json` | Overwritten every run |
+The cache is organized **per app** with human-readable folder names:
+
+```
+cache/
+  data_cache.json                       ← full run snapshot (overwritten every run)
+  _global/
+    ios_sales/sales_YYYYMM_summary.tsv  ← iOS Sales Reports (multi-app, per month)
+    ios/{endpoint}.json                 ← global iOS extra API endpoints
+    index.json / coverage.md            ← API raw index
+  {App Name}/
+    ios/{endpoint}.json                 ← per-app iOS extra API endpoints
+    android/
+      installs_{pkg}_{YYYYMM}_overview.csv  ← Android GCS CSVs
+      {endpoint}.json                   ← per-app Android extra API endpoints
+```
+
+Re-fetch rules: past months are read from disk; current month always re-fetched (partial data). Extra API JSON has a TTL (`EXTRA_API_CACHE_TTL_HOURS`, default 24 h).
+
+Key constants: `CACHE_ROOT = "cache"`, `IOS_SALES_CACHE_DIR`, `IOS_API_RAW_CACHE_DIR`. Path helpers: `_app_folder_name(name)` strips only filesystem-unsafe chars (`/\:*?"<>|`), keeping spaces and accented letters.
 
 ### Credentials
 Stored in `credentials/` (not committed):

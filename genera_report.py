@@ -291,10 +291,10 @@ def _configured_endpoint_names():
 
 
 def build_api_raw_index():
-    """Costruisce un indice dei payload raw salvati in cache/api_raw."""
+    """Costruisce un indice dei payload raw in cache/{app}/ios/ e cache/{app}/android/."""
     index = {
         "generated_at": datetime.now().isoformat(),
-        "root": API_RAW_CACHE_DIR,
+        "root": CACHE_ROOT,
         "stats": {
             "total_files": 0,
             "ok_files": 0,
@@ -305,22 +305,27 @@ def build_api_raw_index():
         },
         "files": [],
     }
-    if not os.path.exists(API_RAW_CACHE_DIR):
+    if not os.path.exists(CACHE_ROOT):
         return index
 
     enabled_names = _configured_endpoint_names()
 
-    for root, _, files in os.walk(API_RAW_CACHE_DIR):
+    for root, dirs, files in os.walk(CACHE_ROOT):
+        # Considera solo cartelle ios/ e android/ (non file nella root di cache)
+        parent = os.path.basename(root)
+        if parent not in ("ios", "android"):
+            continue
+        is_ios = parent == "ios"
         for fn in files:
-            if not fn.lower().endswith(".json") or fn == "index.json":
+            if not fn.lower().endswith(".json") or fn in ("index.json", "data_cache.json"):
                 continue
             full_path = os.path.join(root, fn)
-            rel_path = os.path.relpath(full_path, API_RAW_CACHE_DIR)
+            rel_path = os.path.relpath(full_path, CACHE_ROOT)
             entry = {"path": rel_path}
             index["stats"]["total_files"] += 1
-            if rel_path.startswith("ios" + os.sep):
+            if is_ios:
                 index["stats"]["ios_files"] += 1
-            if rel_path.startswith("google" + os.sep):
+            else:
                 index["stats"]["google_files"] += 1
 
             try:
@@ -330,12 +335,6 @@ def build_api_raw_index():
                 ep_name = ((payload.get("endpoint") or {}).get("name")
                            if isinstance(payload, dict) else None)
                 is_stale = False
-                # Legacy: endpoint ora per-app, vecchi file globali da ignorare.
-                if rel_path in {"ios/appInfos.json", "ios/appStoreVersions.json"}:
-                    entry["stale"] = True
-                    entry["endpoint"] = ep_name or os.path.basename(rel_path).replace(".json", "")
-                    is_stale = True
-                    index["stats"]["stale_files"] += 1
                 if ep_name and ep_name not in enabled_names:
                     entry["stale"] = True
                     entry["endpoint"] = ep_name
@@ -424,7 +423,7 @@ def cleanup_stale_raw_files(index):
     for f in index.get("files", []):
         if not f.get("stale"):
             continue
-        full = os.path.join(API_RAW_CACHE_DIR, f.get("path", ""))
+        full = os.path.join(CACHE_ROOT, f.get("path", ""))
         try:
             if os.path.exists(full):
                 os.remove(full)
@@ -676,11 +675,12 @@ def fetch_ios_extra_data(ios_data):
     app_ids = sorted(ios_data.keys())
     for app_id in app_ids:
         summary["per_app"][app_id] = {}
+        app_name = ios_data[app_id].get("name", str(app_id))
         for spec in ASC.get("extra_app_endpoints", []):
             if spec.get("enabled", True) is False:
                 continue
             name = spec.get("name", "endpoint")
-            local_path = _ios_app_api_local_path(app_id, name)
+            local_path = _ios_app_api_local_path(app_id, name, app_name)
             payload = _load_cached_payload(local_path)
             if payload is None:
                 path = (spec.get("path", "") or "").format(app_id=app_id)
@@ -754,15 +754,22 @@ def fetch_all_android_packages(creds):
         return None
 
 
-CSV_CACHE_DIR = os.path.join("cache", "csv_cache")
-IOS_SALES_CACHE_DIR = os.path.join("cache", "ios_sales_cache")
-API_RAW_CACHE_DIR = os.path.join("cache", "api_raw")
-IOS_API_RAW_CACHE_DIR = os.path.join(API_RAW_CACHE_DIR, "ios")
-GPLAY_API_RAW_CACHE_DIR = os.path.join(API_RAW_CACHE_DIR, "google")
+CACHE_ROOT = "cache"
+IOS_SALES_CACHE_DIR = os.path.join(CACHE_ROOT, "_global", "ios_sales")
+IOS_API_RAW_CACHE_DIR = os.path.join(CACHE_ROOT, "_global", "ios")
+API_RAW_CACHE_DIR = CACHE_ROOT
 
 
-def _csv_local_path(pkg, year, month):
-    return os.path.join(CSV_CACHE_DIR, f"installs_{pkg}_{year}{month:02d}_overview.csv")
+def _app_folder_name(name):
+    """Folder name human-readable: rimuove solo i char non sicuri per filesystem."""
+    s = str(name or "unknown_app").strip()
+    return "".join(c if c not in '/\\:*?"<>|' else "_" for c in s).strip() or "unknown_app"
+
+
+def _csv_local_path(pkg, year, month, app_name=None):
+    folder = _app_folder_name(app_name) if app_name else _safe_name(pkg)
+    return os.path.join(CACHE_ROOT, folder, "android",
+                        f"installs_{pkg}_{year}{month:02d}_overview.csv")
 
 
 def _ios_sales_local_path(year, month):
@@ -773,22 +780,14 @@ def _ios_api_local_path(endpoint_name):
     return os.path.join(IOS_API_RAW_CACHE_DIR, f"{_safe_name(endpoint_name)}.json")
 
 
-def _ios_app_api_local_path(app_id, endpoint_name):
-    return os.path.join(
-        IOS_API_RAW_CACHE_DIR,
-        "apps",
-        _safe_name(app_id),
-        f"{_safe_name(endpoint_name)}.json"
-    )
+def _ios_app_api_local_path(app_id, endpoint_name, app_name=None):
+    folder = _app_folder_name(app_name) if app_name else _safe_name(app_id)
+    return os.path.join(CACHE_ROOT, folder, "ios", f"{_safe_name(endpoint_name)}.json")
 
 
-def _gplay_api_local_path(package, endpoint_name):
-    return os.path.join(
-        GPLAY_API_RAW_CACHE_DIR,
-        "apps",
-        _safe_name(package),
-        f"{_safe_name(endpoint_name)}.json"
-    )
+def _gplay_api_local_path(package, endpoint_name, app_name=None):
+    folder = _app_folder_name(app_name) if app_name else _safe_name(package)
+    return os.path.join(CACHE_ROOT, folder, "android", f"{_safe_name(endpoint_name)}.json")
 
 
 def fetch_android_downloads_by_quarter(packages, quarters):
@@ -807,8 +806,6 @@ def fetch_android_downloads_by_quarter(packages, quarters):
     except ImportError:
         print("   ⚠️  pip install google-cloud-storage per i download Android")
         return {}
-
-    os.makedirs(CSV_CACHE_DIR, exist_ok=True)
 
     sa_creds = service_account.Credentials.from_service_account_file(
         GPLAY["credentials_file"],
@@ -839,8 +836,9 @@ def fetch_android_downloads_by_quarter(packages, quarters):
 
     for pkg in packages:
         pkg_data = {}
+        app_name = packages[pkg] if isinstance(packages, dict) else None
         for (year, month), label in sorted(month_to_q.items()):
-            local_path = _csv_local_path(pkg, year, month)
+            local_path = _csv_local_path(pkg, year, month, app_name)
 
             # Mese corrente: non cachare (dati parziali che cambiano ogni giorno)
             is_current_month = (year == now.year and month == now.month)
@@ -857,6 +855,7 @@ def fetch_android_downloads_by_quarter(packages, quarters):
                 try:
                     raw = blob.download_as_bytes()
                     if not is_current_month:
+                        os.makedirs(os.path.dirname(local_path), exist_ok=True)
                         with open(local_path, "wb") as f:
                             f.write(raw)
                     downloaded += 1
@@ -1025,7 +1024,6 @@ def _fetch_google_paginated(base_url, path, token, params=None,
 def fetch_google_extra_data(android_data):
     """Scarica endpoint Google extra e salva raw JSON in cache/api_raw/google."""
     print("\n🤖 Endpoint extra Google...")
-    os.makedirs(GPLAY_API_RAW_CACHE_DIR, exist_ok=True)
     packages = sorted(android_data.keys())
     summary = {"androidpublisher": {}, "play_reporting": {}}
     cached_hits = 0
@@ -1051,11 +1049,12 @@ def fetch_google_extra_data(android_data):
         base_url = "https://androidpublisher.googleapis.com"
         for pkg in packages:
             summary["androidpublisher"][pkg] = {}
+            app_name = android_data[pkg].get("name", pkg)
             for spec in GPLAY.get("extra_androidpublisher_endpoints", []):
                 if spec.get("enabled", True) is False:
                     continue
                 name = spec.get("name", "endpoint")
-                local_path = _gplay_api_local_path(pkg, f"androidpublisher_{name}")
+                local_path = _gplay_api_local_path(pkg, f"androidpublisher_{name}", app_name)
                 payload = _load_cached_payload(local_path)
                 if payload is None:
                     path = (spec.get("path", "") or "").format(package=pkg)
@@ -1090,11 +1089,12 @@ def fetch_google_extra_data(android_data):
         base_url = "https://playdeveloperreporting.googleapis.com"
         for pkg in packages:
             summary["play_reporting"][pkg] = {}
+            app_name = android_data[pkg].get("name", pkg)
             for spec in GPLAY.get("extra_play_reporting_endpoints", []):
                 if spec.get("enabled", True) is False:
                     continue
                 name = spec.get("name", "endpoint")
-                local_path = _gplay_api_local_path(pkg, f"playreporting_{name}")
+                local_path = _gplay_api_local_path(pkg, f"playreporting_{name}", app_name)
                 payload = _load_cached_payload(local_path)
                 if payload is None:
                     path = (spec.get("path", "") or "").format(package=pkg)
@@ -1772,9 +1772,10 @@ if __name__ == "__main__":
             print(f"\n   ⚠️  Endpoint extra Google non completati: {e}")
 
     raw_index = build_api_raw_index()
-    raw_index_path = os.path.join(API_RAW_CACHE_DIR, "index.json")
+    raw_index_path = os.path.join(CACHE_ROOT, "_global", "index.json")
     _write_json(raw_index_path, raw_index)
-    coverage_path = os.path.join(API_RAW_CACHE_DIR, "coverage.md")
+    coverage_path = os.path.join(CACHE_ROOT, "_global", "coverage.md")
+    os.makedirs(os.path.dirname(coverage_path), exist_ok=True)
     with open(coverage_path, "w", encoding="utf-8") as f:
         f.write(build_api_raw_coverage_markdown(raw_index))
     print(f"\n🧭 Indice raw API aggiornato: {raw_index_path}")
@@ -1790,8 +1791,8 @@ if __name__ == "__main__":
         "android_extra": android_extra,
         "api_raw_index": raw_index.get("stats", {}),
     }
-    os.makedirs("cache", exist_ok=True)
-    cache_path = os.path.join("cache", "data_cache.json")
+    os.makedirs(CACHE_ROOT, exist_ok=True)
+    cache_path = os.path.join(CACHE_ROOT, "data_cache.json")
     with open(cache_path, "w", encoding="utf-8") as f:
         json.dump(cache, f, indent=2, ensure_ascii=False)
     print(f"\n💾 Cache salvata in {cache_path}")
