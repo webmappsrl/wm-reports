@@ -38,6 +38,9 @@ ASC = {
     "issuer_id":     "69a6de8e-f769-47e3-e053-5b8c7c11a4d1",
     "key_file":      "credentials/AuthKey_Y28CRPWQBW.p8",
     "vendor_number": "87872021",
+    # Tipi prodotto iOS da contare come download:
+    # 1/1F = first download (paid/free), 1T = redownload.
+    "allowed_product_types": {"1", "1F", "1T"},
     # Lascia vuoto {} per auto-scoperta da App Store Connect.
     "apps": {}
 }
@@ -46,6 +49,18 @@ GPLAY = {
     "credentials_file":    "credentials/ethereal-aria-490012-g1-6ed974f9a433.json",
     "gcs_bucket":          "pubsite_prod_rev_06226380571864391430",
     "developer_account_id": "9195418803839573255",
+    # Metrica installazioni Android da usare nei CSV "overview".
+    # Per allinearsi meglio ai "download utenti" usare Daily User Installs.
+    "installs_metric": "Daily User Installs",
+    # Fallback se la colonna principale non è presente nel CSV.
+    "installs_metric_fallbacks": ["Daily Device Installs", "Install events"],
+    # Override modalità per package specifici:
+    # - "sum_metric": somma giornaliera della metrica configurata (default)
+    # - "active_growth": crescita netta mensile di Active Device Installs (solo delta positivi)
+    "installs_mode_overrides": {
+        # ITINERA ROMANICA+: usa la regola standard basata su Daily User Installs.
+        "it.webmapp.ir": "sum_metric",
+    },
     # Fallback manuale se developer_account_id è vuoto.
     "packages": {
         "it.webmapp.sicai":               "Mappa Digitale Sentiero Italia",
@@ -168,6 +183,7 @@ def fetch_ios_downloads_by_quarter(token, vendor_number, quarters):
 
     headers  = {"Authorization": f"Bearer {token}"}
     base_url = "https://api.appstoreconnect.apple.com/v1/salesReports"
+    os.makedirs(IOS_SALES_CACHE_DIR, exist_ok=True)
 
     # Mappa (year, month) -> quarter_label
     month_to_q = {}
@@ -176,26 +192,60 @@ def fetch_ios_downloads_by_quarter(token, vendor_number, quarters):
             month_to_q[(y, m)] = label
 
     totals = {}  # apple_id -> {label: count}
+    allowed_types = {
+        str(x).strip().upper()
+        for x in ASC.get("allowed_product_types", {"1", "1F", "1T"})
+        if str(x).strip()
+    }
+    now = datetime.now()
+    downloaded, cached, missing = 0, 0, 0
 
     for (year, month), label in sorted(month_to_q.items()):
-        report_date = f"{year}-{month:02d}"
-        r = requests.get(base_url, headers=headers, params={
-            "filter[frequency]":      "MONTHLY",
-            "filter[reportDate]":     report_date,
-            "filter[reportType]":     "SALES",
-            "filter[reportSubType]":  "SUMMARY",
-            "filter[vendorNumber]":   vendor_number,
-        })
-        if not r.ok or not r.content:
-            continue
-        try:
-            text = gzip.decompress(r.content).decode("utf-8")
-        except Exception:
-            continue
+        local_path = _ios_sales_local_path(year, month)
+        is_current_month = (year == now.year and month == now.month)
+        text = None
+
+        if not is_current_month and os.path.exists(local_path):
+            try:
+                with open(local_path, "r", encoding="utf-8") as f:
+                    text = f.read()
+                cached += 1
+            except Exception:
+                text = None
+
+        if text is None:
+            report_date = f"{year}-{month:02d}"
+            r = requests.get(base_url, headers=headers, params={
+                "filter[frequency]":      "MONTHLY",
+                "filter[reportDate]":     report_date,
+                "filter[reportType]":     "SALES",
+                "filter[reportSubType]":  "SUMMARY",
+                "filter[vendorNumber]":   vendor_number,
+            })
+            if not r.ok or not r.content:
+                missing += 1
+                continue
+            try:
+                text = gzip.decompress(r.content).decode("utf-8")
+            except Exception:
+                missing += 1
+                continue
+
+            if not is_current_month:
+                try:
+                    with open(local_path, "w", encoding="utf-8") as f:
+                        f.write(text)
+                except Exception:
+                    pass
+            downloaded += 1
+
         reader = csv.DictReader(text.splitlines(), delimiter="\t")
         for row in reader:
             apple_id = (row.get("Apple Identifier") or "").strip()
             if not apple_id:
+                continue
+            product_type = (row.get("Product Type Identifier") or "").strip().upper()
+            if allowed_types and product_type not in allowed_types:
                 continue
             try:
                 units = int(row.get("Units", "0"))
@@ -208,6 +258,7 @@ def fetch_ios_downloads_by_quarter(token, vendor_number, quarters):
             totals[apple_id][label] = totals[apple_id].get(label, 0) + units
         time.sleep(0.2)
 
+    print(f"cache iOS: scaricati={downloaded}, da cache={cached}, non trovati={missing}")
     return totals
 
 
@@ -280,10 +331,15 @@ def fetch_all_android_packages(creds):
 
 
 CSV_CACHE_DIR = os.path.join("cache", "csv_cache")
+IOS_SALES_CACHE_DIR = os.path.join("cache", "ios_sales_cache")
 
 
 def _csv_local_path(pkg, year, month):
     return os.path.join(CSV_CACHE_DIR, f"installs_{pkg}_{year}{month:02d}_overview.csv")
+
+
+def _ios_sales_local_path(year, month):
+    return os.path.join(IOS_SALES_CACHE_DIR, f"sales_{year}{month:02d}_summary.tsv")
 
 
 def fetch_android_downloads_by_quarter(packages, quarters):
@@ -319,6 +375,16 @@ def fetch_android_downloads_by_quarter(packages, quarters):
             month_to_q[(y, m)] = label
 
     now = datetime.now()
+    metric_col = (GPLAY.get("installs_metric") or "Daily User Installs").strip()
+    fallback_cols = [
+        c.strip() for c in (GPLAY.get("installs_metric_fallbacks") or [])
+        if isinstance(c, str) and c.strip()
+    ]
+    mode_overrides = {
+        str(k).strip().lower(): str(v).strip().lower()
+        for k, v in (GPLAY.get("installs_mode_overrides") or {}).items()
+        if str(k).strip()
+    }
     downloaded, cached, missing = 0, 0, 0
     totals = {}
 
@@ -353,15 +419,37 @@ def fetch_android_downloads_by_quarter(packages, quarters):
                 text = raw.decode("utf-16")
             except UnicodeDecodeError:
                 text = raw.decode("utf-8", errors="replace")
-            reader = csv.DictReader(text.splitlines())
-            for row in reader:
+            rows = list(csv.DictReader(text.splitlines()))
+
+            def _to_int(value):
                 try:
-                    installs = int(row.get("Daily Device Installs", "0").strip())
+                    return int(str(value or "0").replace(",", "").strip())
                 except (ValueError, AttributeError):
-                    installs = 0
-                if installs <= 0:
-                    continue
-                pkg_data[label] = pkg_data.get(label, 0) + installs
+                    return 0
+
+            mode = mode_overrides.get(pkg.strip().lower(), "sum_metric")
+            month_value = 0
+
+            if mode == "active_growth":
+                # Somma solo gli incrementi giornalieri della base attiva.
+                prev_active = None
+                for row in rows:
+                    curr_active = _to_int(row.get("Active Device Installs"))
+                    if prev_active is not None and curr_active > prev_active:
+                        month_value += (curr_active - prev_active)
+                    prev_active = curr_active
+            else:
+                for row in rows:
+                    raw_installs = row.get(metric_col)
+                    if raw_installs in (None, ""):
+                        for c in fallback_cols:
+                            raw_installs = row.get(c)
+                            if raw_installs not in (None, ""):
+                                break
+                    month_value += _to_int(raw_installs)
+
+            if month_value > 0:
+                pkg_data[label] = pkg_data.get(label, 0) + month_value
         if pkg_data:
             totals[pkg] = pkg_data
 
@@ -409,6 +497,7 @@ def fetch_android_data(quarters):
         dl = android_dl.get(pkg, {})
         results[pkg] = {
             "name":      name,
+            "package":   pkg,
             "platform":  "Android",
             "downloads": dl,   # può essere {} se GCS non ha dati
         }
@@ -615,7 +704,7 @@ def chart_top_apps(rows, quarters, n=10):
     ax.set_yticks(list(y))
     ax.set_yticklabels(names, fontsize=8)
     ax.xaxis.set_major_formatter(mticker.FuncFormatter(lambda v, _: _fmt(int(v))))
-    ax.set_xlabel("Download / Installazioni (totale periodo)", fontsize=8)
+    ax.set_xlabel("Download / Installazioni (totale 4 quarter)", fontsize=8)
     ax.set_title(f"Top {n} App per Download", fontsize=11,
                  fontweight="bold", color=C_PRIMARY)
     ax.legend(fontsize=8, loc="lower right")
@@ -872,7 +961,8 @@ def genera_pdf(ios_data, android_data, quarters, output_path):
     story.append(Paragraph(
         f"La tabella riporta, per ciascuna applicazione, i download (iOS) e le installazioni (Android) "
         f"per quarter. I quarter coperti sono: {', '.join(reversed(q_labels))}. "
-        f"Il quarter corrente ({q_labels[0]}) include solo i mesi già trascorsi.",
+        f"Il quarter corrente ({q_labels[0]}) include solo i mesi già trascorsi. "
+        f"La colonna totale somma solo questi quarter (non il lifecycle completo).",
         body_style
     ))
     story.append(Spacer(1, 0.3 * cm))
@@ -885,7 +975,7 @@ def genera_pdf(ios_data, android_data, quarters, output_path):
     header = [_th("App"), _th("Piatt.")]
     for label in q_labels:
         header += [_th(f"iOS\n{label}"), _th(f"And\n{label}"), _th(f"Tot\n{label}")]
-    header.append(_th("Totale\nPeriodo"))
+    header.append(_th("Totale\n4Q"))
 
     table_data = [header]
 
@@ -972,8 +1062,9 @@ def genera_pdf(ios_data, android_data, quarters, output_path):
     story.append(Paragraph(
         "Fonte: Apple App Store Connect Sales Reports (MONTHLY/SALES/SUMMARY) · "
         "Google Play Console Cloud Storage (stats/installs/*.csv). "
-        "I download iOS contano le unità vendute/scaricate. "
-        "Le installazioni Android si basano sul conteggio giornaliero 'Daily Device Installs'.",
+        "I download iOS contano solo i Product Type Identifier 1, 1F, 1T (download + redownload). "
+        "Le installazioni Android usano la metrica configurata nei CSV overview "
+        "(default: 'Daily User Installs', con fallback configurabili).",
         note_style
     ))
 
