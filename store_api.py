@@ -52,7 +52,7 @@ ASC = {
         {
             "name": "apps",
             "path": "/v1/apps",
-            "params": {"limit": 200, "fields[apps]": "name,bundleId,sku,primaryLocale"},
+            "params": {"limit": 200, "fields[apps]": "name,bundleId,sku,primaryLocale,averageUserRating,userRatingCount"},
             "paginated": True,
         },
         {
@@ -180,6 +180,7 @@ C_LIGHT   = "#ECEFF1"
 
 CACHE_ROOT = "cache"
 IOS_SALES_CACHE_DIR = os.path.join(CACHE_ROOT, "_global", "ios_sales")
+IOS_SALES_YEARLY_CACHE_DIR = os.path.join(CACHE_ROOT, "_global", "ios_sales_yearly")
 IOS_API_RAW_CACHE_DIR = os.path.join(CACHE_ROOT, "_global", "ios")
 API_RAW_CACHE_DIR = CACHE_ROOT
 
@@ -236,6 +237,48 @@ def _read_nested(data, dotted_path):
         if cur is None:
             return None
     return cur
+
+
+def _resolve_vendor_numbers(vendor_numbers=None):
+    """
+    Normalizza vendor number iOS da config/argomento.
+    Supporta:
+      - stringa singola ("87872021")
+      - stringa multipla separata da virgola/spazio ("87872021,12345678")
+      - lista/tuple/set di stringhe o numeri
+      - ASC["vendor_numbers"] (preferito) o ASC["vendor_number"] (legacy)
+    """
+    raw = vendor_numbers
+    if raw is None:
+        raw = ASC.get("vendor_numbers", ASC.get("vendor_number", ""))
+
+    items = []
+    if isinstance(raw, (list, tuple, set)):
+        for x in raw:
+            v = str(x).strip()
+            if v:
+                items.append(v)
+    else:
+        text = str(raw or "").strip()
+        if text:
+            text = text.replace(";", ",")
+            for part in text.split(","):
+                part = part.strip()
+                if not part:
+                    continue
+                for token in part.split():
+                    token = token.strip()
+                    if token:
+                        items.append(token)
+
+    seen = set()
+    out = []
+    for v in items:
+        if v in seen:
+            continue
+        seen.add(v)
+        out.append(v)
+    return out
 
 
 def _write_json(path, payload):
@@ -460,8 +503,19 @@ def _csv_local_path(pkg, year, month, app_name=None):
                         f"installs_{pkg}_{year}{month:02d}_overview.csv")
 
 
-def _ios_sales_local_path(year, month):
-    return os.path.join(IOS_SALES_CACHE_DIR, f"sales_{year}{month:02d}_summary.tsv")
+def _ios_sales_local_path(year, month, vendor_number=None, include_vendor=False):
+    suffix = ""
+    if include_vendor and vendor_number:
+        suffix = f"_{_safe_name(vendor_number)}"
+    return os.path.join(IOS_SALES_CACHE_DIR, f"sales_{year}{month:02d}{suffix}_summary.tsv")
+
+
+def _ios_sales_yearly_local_path(year, vendor_number=None, include_vendor=False):
+    """Path cache per report Sales YEARLY (un file per anno, eventualmente per vendor)."""
+    suffix = ""
+    if include_vendor and vendor_number:
+        suffix = f"_{_safe_name(vendor_number)}"
+    return os.path.join(IOS_SALES_YEARLY_CACHE_DIR, f"sales_{year}{suffix}_yearly_summary.tsv")
 
 
 def _ios_api_local_path(endpoint_name):
@@ -530,7 +584,8 @@ def fetch_ios_downloads_by_quarter(token, vendor_number, quarters):
     a coprire tutti i quarter richiesti.
     Restituisce: {apple_id_str: {quarter_label: download_count, ...}}
     """
-    if not vendor_number:
+    vendors = _resolve_vendor_numbers(vendor_number)
+    if not vendors:
         return {}
 
     headers  = {"Authorization": f"Bearer {token}"}
@@ -552,65 +607,168 @@ def fetch_ios_downloads_by_quarter(token, vendor_number, quarters):
     now = datetime.now()
     downloaded, cached, missing = 0, 0, 0
 
+    include_vendor_in_cache = len(vendors) > 1
+
     for (year, month), label in sorted(month_to_q.items()):
-        local_path = _ios_sales_local_path(year, month)
         is_current_month = (year == now.year and month == now.month)
-        text = None
+        texts = []
 
-        if not is_current_month and os.path.exists(local_path):
-            try:
-                with open(local_path, "r", encoding="utf-8") as f:
-                    text = f.read()
-                cached += 1
-            except Exception:
-                text = None
+        for vendor in vendors:
+            local_path = _ios_sales_local_path(
+                year, month,
+                vendor_number=vendor,
+                include_vendor=include_vendor_in_cache,
+            )
+            text = None
 
-        if text is None:
-            report_date = f"{year}-{month:02d}"
-            r = requests.get(base_url, headers=headers, params={
-                "filter[frequency]":      "MONTHLY",
-                "filter[reportDate]":     report_date,
-                "filter[reportType]":     "SALES",
-                "filter[reportSubType]":  "SUMMARY",
-                "filter[vendorNumber]":   vendor_number,
-            })
-            if not r.ok or not r.content:
-                missing += 1
-                continue
-            try:
-                text = gzip.decompress(r.content).decode("utf-8")
-            except Exception:
-                missing += 1
-                continue
+            if not is_current_month and os.path.exists(local_path):
+                try:
+                    with open(local_path, "r", encoding="utf-8") as f:
+                        text = f.read()
+                    cached += 1
+                except Exception:
+                    text = None
 
-            if not is_current_month:
+            if text is None:
+                report_date = f"{year}-{month:02d}"
+                r = requests.get(base_url, headers=headers, params={
+                    "filter[frequency]":      "MONTHLY",
+                    "filter[reportDate]":     report_date,
+                    "filter[reportType]":     "SALES",
+                    "filter[reportSubType]":  "SUMMARY",
+                    "filter[vendorNumber]":   vendor,
+                })
+                if not r.ok or not r.content:
+                    missing += 1
+                    continue
+                try:
+                    text = gzip.decompress(r.content).decode("utf-8")
+                except Exception:
+                    missing += 1
+                    continue
+
+                if not is_current_month:
+                    try:
+                        with open(local_path, "w", encoding="utf-8") as f:
+                            f.write(text)
+                    except Exception:
+                        pass
+                downloaded += 1
+                time.sleep(0.2)
+
+            texts.append(text)
+
+        for text in texts:
+            reader = csv.DictReader(text.splitlines(), delimiter="\t")
+            for row in reader:
+                apple_id = (row.get("Apple Identifier") or "").strip()
+                if not apple_id:
+                    continue
+                product_type = (row.get("Product Type Identifier") or "").strip().upper()
+                if allowed_types and product_type not in allowed_types:
+                    continue
+                try:
+                    units = int(row.get("Units", "0"))
+                except ValueError:
+                    units = 0
+                if units <= 0:
+                    continue
+                if apple_id not in totals:
+                    totals[apple_id] = {}
+                totals[apple_id][label] = totals[apple_id].get(label, 0) + units
+
+    vendor_info = f", vendor={len(vendors)}"
+    print(f"cache iOS: scaricati={downloaded}, da cache={cached}, non trovati={missing}{vendor_info}")
+    return totals
+
+
+def fetch_ios_downloads_by_year(token, vendor_number, years):
+    """
+    Scarica i Sales Reports YEARLY da App Store Connect per gli anni richiesti.
+    Restituisce: {apple_id_str: {year: download_count, ...}}
+    """
+    vendors = _resolve_vendor_numbers(vendor_number)
+    if not vendors:
+        return {}
+
+    headers = {"Authorization": f"Bearer {token}"}
+    base_url = "https://api.appstoreconnect.apple.com/v1/salesReports"
+    os.makedirs(IOS_SALES_YEARLY_CACHE_DIR, exist_ok=True)
+
+    totals = {}
+    allowed_types = {
+        str(x).strip().upper()
+        for x in ASC.get("allowed_product_types", {"1", "1F", "1T"})
+        if str(x).strip()
+    }
+    downloaded, cached, missing = 0, 0, 0
+    include_vendor_in_cache = len(vendors) > 1
+
+    for year in sorted(years):
+        texts = []
+        for vendor in vendors:
+            local_path = _ios_sales_yearly_local_path(
+                year,
+                vendor_number=vendor,
+                include_vendor=include_vendor_in_cache,
+            )
+            text = None
+            if os.path.exists(local_path):
+                try:
+                    with open(local_path, "r", encoding="utf-8") as f:
+                        text = f.read()
+                    cached += 1
+                except Exception:
+                    text = None
+
+            if text is None:
+                r = requests.get(base_url, headers=headers, params={
+                    "filter[frequency]":      "YEARLY",
+                    "filter[reportDate]":     str(year),
+                    "filter[reportType]":     "SALES",
+                    "filter[reportSubType]":  "SUMMARY",
+                    "filter[vendorNumber]":   vendor,
+                })
+                if not r.ok or not r.content:
+                    missing += 1
+                    continue
+                try:
+                    text = gzip.decompress(r.content).decode("utf-8")
+                except Exception:
+                    missing += 1
+                    continue
                 try:
                     with open(local_path, "w", encoding="utf-8") as f:
                         f.write(text)
                 except Exception:
                     pass
-            downloaded += 1
+                downloaded += 1
+                time.sleep(0.2)
 
-        reader = csv.DictReader(text.splitlines(), delimiter="\t")
-        for row in reader:
-            apple_id = (row.get("Apple Identifier") or "").strip()
-            if not apple_id:
-                continue
-            product_type = (row.get("Product Type Identifier") or "").strip().upper()
-            if allowed_types and product_type not in allowed_types:
-                continue
-            try:
-                units = int(row.get("Units", "0"))
-            except ValueError:
-                units = 0
-            if units <= 0:
-                continue
-            if apple_id not in totals:
-                totals[apple_id] = {}
-            totals[apple_id][label] = totals[apple_id].get(label, 0) + units
-        time.sleep(0.2)
+            if text:
+                texts.append(text)
 
-    print(f"cache iOS: scaricati={downloaded}, da cache={cached}, non trovati={missing}")
+        for text in texts:
+            reader = csv.DictReader(text.splitlines(), delimiter="\t")
+            for row in reader:
+                apple_id = (row.get("Apple Identifier") or "").strip()
+                if not apple_id:
+                    continue
+                product_type = (row.get("Product Type Identifier") or "").strip().upper()
+                if allowed_types and product_type not in allowed_types:
+                    continue
+                try:
+                    units = int(row.get("Units", "0"))
+                except ValueError:
+                    units = 0
+                if units <= 0:
+                    continue
+                if apple_id not in totals:
+                    totals[apple_id] = {}
+                totals[apple_id][year] = totals[apple_id].get(year, 0) + units
+
+    if downloaded or cached or missing:
+        print(f"cache iOS yearly: scaricati={downloaded}, da cache={cached}, non trovati={missing}")
     return totals
 
 
@@ -624,18 +782,18 @@ def fetch_ios_data(quarters):
         apps = fetch_all_asc_apps(token)
         print(f"{len(apps)} app trovate")
 
-    vendor = ASC.get("vendor_number", "").strip()
+    vendors = _resolve_vendor_numbers()
     ios_dl = {}
-    if vendor:
+    if vendors:
         print("   Download iOS (Sales Reports)...", end=" ", flush=True)
         try:
-            ios_dl = fetch_ios_downloads_by_quarter(token, vendor, quarters)
+            ios_dl = fetch_ios_downloads_by_quarter(token, vendors, quarters)
             total = sum(sum(v.values()) for v in ios_dl.values())
             print(f"OK — {len(ios_dl)} app con dati, {_fmt(total)} download totali")
         except Exception as e:
             print(f"errore: {e}")
     else:
-        print("   ⚠️  vendor_number non configurato")
+        print("   ⚠️  vendor_number/vendor_numbers non configurato")
 
     results = {}
     q_labels = [label for _, _, _, label in quarters]

@@ -42,6 +42,7 @@ from store_api import (
     C_PRIMARY, C_ACCENT, C_SUCCESS, C_WARNING, C_NEUTRAL, C_LIGHT,
     get_quarters,
     get_asc_token,
+    fetch_ios_downloads_by_year,
     _app_folder_name,
     _csv_local_path,
     _ios_sales_local_path,
@@ -50,6 +51,7 @@ from store_api import (
     _fetch_ios_extra_for_app,
     _fetch_android_publisher_extra_for_package,
     _fetch_android_reporting_extra_for_package,
+    _resolve_vendor_numbers,
     _fmt, _safe_name,
 )
 
@@ -59,18 +61,25 @@ from store_api import (
 
 N_QUARTERS     = 4   # quarter da mostrare nella sezione quarterly
 DEFAULT_MONTHS = 36  # mesi lifetime di default
+IOS_MONTHLY_REPORT_MAX_MONTHS = 12  # ASC Sales MONTHLY disponibili solo su finestra recente
+# Mesi Android da scaricare per il grafico annuale (storico multi-anno, es. dal 2022)
+ANDROID_YEARLY_MONTHS = 60  # ~5 anni
+# Anni da richiedere per i report iOS YEARLY (retroattività)
+IOS_YEARLY_YEARS_BACK = 10
 
 
 # ═══════════════════════════════════════════════════════════
 # FETCH AUTONOMO DATI EXTRA
 # ═══════════════════════════════════════════════════════════
 
-def fetch_app_extra_data(apple_id, display_name, package):
+def fetch_app_extra_data(apple_id, display_name, package, android_name=None):
     """
     Scarica e aggiorna la cache dei dati extra per questa app (iOS + Android + Analytics).
     Chiamato da main() prima della generazione PDF — rende genera_report_app.py autonomo.
-    Delega alle funzioni atomiche di genera_report.py (DRY).
+    Delega alle funzioni atomiche di store_api.py (DRY).
+    android_name: nome Android se diverso da display_name (es. "Cammini d'Italia" vs "Cammini di Italia")
     """
+    and_name = android_name or display_name
     if apple_id:
         try:
             token = get_asc_token()
@@ -83,7 +92,7 @@ def fetch_app_extra_data(apple_id, display_name, package):
             token_pub = _get_google_access_token(
                 ["https://www.googleapis.com/auth/androidpublisher"]
             )
-            _fetch_android_publisher_extra_for_package(token_pub, package, display_name)
+            _fetch_android_publisher_extra_for_package(token_pub, package, and_name)
         except Exception as e:
             print(f"   extra Android publisher KO: {e}")
 
@@ -91,7 +100,7 @@ def fetch_app_extra_data(apple_id, display_name, package):
             token_rep = _get_google_access_token(
                 ["https://www.googleapis.com/auth/playdeveloperreporting"]
             )
-            _fetch_android_reporting_extra_for_package(token_rep, package, display_name)
+            _fetch_android_reporting_extra_for_package(token_rep, package, and_name)
         except Exception as e:
             print(f"   extra Play Reporting KO: {e}")
 
@@ -211,7 +220,7 @@ def find_app(query):
 # FETCH DATI MENSILI iOS
 # ═══════════════════════════════════════════════════════════
 
-def fetch_monthly_ios(apple_id, token, vendor_number, months_range):
+def fetch_monthly_ios(apple_id, token, vendor_numbers, months_range):
     """
     Legge i Sales Report mensili (da cache o API) e filtra per apple_id.
     Returns: {(year, month): count}
@@ -226,57 +235,67 @@ def fetch_monthly_ios(apple_id, token, vendor_number, months_range):
     base    = "https://api.appstoreconnect.apple.com/v1/salesReports"
     totals  = {}
     downloaded = cached = missing = 0
+    vendors = _resolve_vendor_numbers(vendor_numbers)
+    if not vendors:
+        return {}
+    include_vendor_in_cache = len(vendors) > 1
 
     for year, month in months_range:
-        local  = _ios_sales_local_path(year, month)
         is_cur = (year == now.year and month == now.month)
-        text   = None
-
-        if not is_cur and os.path.exists(local):
-            try:
-                with open(local, "r", encoding="utf-8") as f:
-                    text = f.read()
-                cached += 1
-            except Exception:
-                text = None
-
-        if text is None:
-            r = requests.get(base, headers=headers, params={
-                "filter[frequency]":     "MONTHLY",
-                "filter[reportDate]":    f"{year}-{month:02d}",
-                "filter[reportType]":    "SALES",
-                "filter[reportSubType]": "SUMMARY",
-                "filter[vendorNumber]":  vendor_number,
-            })
-            if not r.ok or not r.content:
-                missing += 1
-                continue
-            try:
-                text = gzip.decompress(r.content).decode("utf-8")
-            except Exception:
-                missing += 1
-                continue
-            if not is_cur:
-                with open(local, "w", encoding="utf-8") as f:
-                    f.write(text)
-            downloaded += 1
-            time.sleep(0.2)
-
         count = 0
-        for row in csv.DictReader(text.splitlines(), delimiter="\t"):
-            if (row.get("Apple Identifier") or "").strip() != str(apple_id):
-                continue
-            pt = (row.get("Product Type Identifier") or "").strip().upper()
-            if allowed and pt not in allowed:
-                continue
-            try:
-                count += int(row.get("Units", "0"))
-            except ValueError:
-                pass
+
+        for vendor in vendors:
+            local = _ios_sales_local_path(
+                year, month,
+                vendor_number=vendor,
+                include_vendor=include_vendor_in_cache,
+            )
+            text = None
+
+            if not is_cur and os.path.exists(local):
+                try:
+                    with open(local, "r", encoding="utf-8") as f:
+                        text = f.read()
+                    cached += 1
+                except Exception:
+                    text = None
+
+            if text is None:
+                r = requests.get(base, headers=headers, params={
+                    "filter[frequency]":     "MONTHLY",
+                    "filter[reportDate]":    f"{year}-{month:02d}",
+                    "filter[reportType]":    "SALES",
+                    "filter[reportSubType]": "SUMMARY",
+                    "filter[vendorNumber]":  vendor,
+                })
+                if not r.ok or not r.content:
+                    missing += 1
+                    continue
+                try:
+                    text = gzip.decompress(r.content).decode("utf-8")
+                except Exception:
+                    missing += 1
+                    continue
+                if not is_cur:
+                    with open(local, "w", encoding="utf-8") as f:
+                        f.write(text)
+                downloaded += 1
+                time.sleep(0.2)
+
+            for row in csv.DictReader(text.splitlines(), delimiter="\t"):
+                if (row.get("Apple Identifier") or "").strip() != str(apple_id):
+                    continue
+                pt = (row.get("Product Type Identifier") or "").strip().upper()
+                if allowed and pt not in allowed:
+                    continue
+                try:
+                    count += int(row.get("Units", "0"))
+                except ValueError:
+                    pass
         if count > 0:
             totals[(year, month)] = count
 
-    print(f"iOS: {downloaded} scaricati, {cached} da cache, {missing} non trovati")
+    print(f"iOS: {downloaded} scaricati, {cached} da cache, {missing} non trovati, vendor={len(vendors)}")
     return totals
 
 
@@ -387,15 +406,22 @@ def monthly_to_quarterly(monthly, quarters):
 # LOAD EXTRA CACHE DATA
 # ═══════════════════════════════════════════════════════════
 
-def load_extra_cache(app_name, apple_id=None):
+def load_extra_cache(app_name, apple_id=None, android_name=None):
     """
     Carica dati extra da cache per questa app.
+    android_name: nome Android se diverso da app_name (per app con nomi diversi sui due store).
     Returns: dict con sezioni ios_appInfos, ios_appStoreVersions, ios_customerReviews,
              android_reviews, android_anomalies, ios_global_record
     """
     folder  = _app_folder_name(app_name)
     ios_dir = os.path.join(CACHE_ROOT, folder, "ios")
     and_dir = os.path.join(CACHE_ROOT, folder, "android")
+    # Fallback: se la cartella android non esiste con il nome principale,
+    # prova con il nome Android (utile quando iOS e Android hanno nomi diversi)
+    if not os.path.exists(and_dir) and android_name and android_name != app_name:
+        alt_and_dir = os.path.join(CACHE_ROOT, _app_folder_name(android_name), "android")
+        if os.path.exists(alt_and_dir):
+            and_dir = alt_and_dir
     extra   = {}
 
     def _load(path):
@@ -505,6 +531,41 @@ def chart_quarterly_grouped(q_ios, q_and, quarters):
     ax.set_title("Download per Quarter — iOS vs Android", fontsize=11,
                  fontweight="bold", color=C_PRIMARY)
     ax.spines["top"].set_visible(False); ax.spines["right"].set_visible(False)
+    plt.tight_layout()
+    return _fig_to_buf(fig)
+
+
+def chart_yearly_grouped(y_ios, y_and, years):
+    """Grouped bar chart per anno: iOS e Android affiancati (anni comuni)."""
+    ios_v = [y_ios.get(yr, 0) for yr in years]
+    and_v = [y_and.get(yr, 0) for yr in years]
+    tot_v = [i + a for i, a in zip(ios_v, and_v)]
+    max_v = max(tot_v) if tot_v and max(tot_v) > 0 else 1
+
+    x = range(len(years))
+    w = 0.35
+    fig, ax = plt.subplots(figsize=(8, 4))
+    ax.set_facecolor("#FAFAFA")
+    fig.patch.set_facecolor("#FAFAFA")
+
+    b1 = ax.bar([xi - w / 2 for xi in x], ios_v, width=w, label="iOS", color="#1565C0")
+    b2 = ax.bar([xi + w / 2 for xi in x], and_v, width=w, label="Android", color="#2E7D32")
+
+    for bar in list(b1) + list(b2):
+        h = bar.get_height()
+        if h > 0:
+            ax.text(bar.get_x() + bar.get_width() / 2, h + max_v * 0.015,
+                    _fmt(int(h)), ha="center", va="bottom", fontsize=7, fontweight="bold")
+
+    ax.set_xticks(list(x))
+    ax.set_xticklabels([str(yr) for yr in years], fontsize=9)
+    ax.yaxis.set_major_formatter(mticker.FuncFormatter(lambda v, _: _fmt(int(v))))
+    ax.set_ylabel("Download / Installazioni", fontsize=8)
+    ax.legend(fontsize=8)
+    ax.set_title("Download aggregati per anno — iOS vs Android", fontsize=11,
+                 fontweight="bold", color=C_PRIMARY)
+    ax.spines["top"].set_visible(False)
+    ax.spines["right"].set_visible(False)
     plt.tight_layout()
     return _fig_to_buf(fig)
 
@@ -871,7 +932,7 @@ def chart_traffic_sources(discovery_data):
 
 def genera_pdf_app(app_name, apple_id, package,
                    ios_m, and_m, months_range, quarters,
-                   extra_cache, output_path):
+                   ios_yearly=None, and_by_year_android=None, extra_cache=None, output_path=None):
 
     from reportlab.lib.pagesizes import A4
     from reportlab.lib import colors
@@ -1199,6 +1260,63 @@ def genera_pdf_app(app_name, apple_id, package,
                          colors.HexColor("#F5F7FA" if i % 2 == 1 else "#FFFFFF")))
     q_tbl.setStyle(TableStyle(q_style))
     story.append(q_tbl)
+    story.append(Spacer(1, 0.5 * cm))
+
+    # Grafico annuale (iOS da API YEARLY, Android da storico multi-anno; tutti gli anni con almeno un dato)
+    story.append(Paragraph("Download aggregati per anno", h2_s))
+    ios_yearly_app = (ios_yearly or {}).get(str(apple_id), {}) if apple_id else {}
+    # Android: usa storico multi-anno se passato, altrimenti solo aggregazione dai 12 mesi del report
+    if and_by_year_android is not None:
+        and_by_year = dict(and_by_year_android)
+    else:
+        and_by_year = {}
+        for (y, m), v in (and_m or {}).items():
+            and_by_year[y] = and_by_year.get(y, 0) + v
+    # Anno corrente: allinea il totale al grafico mensile (somma dei mesi in months_range) così i totali coincidono
+    cur_year = now.year
+    if (and_m or {}) and months_range:
+        sum_cur_year_from_monthly = sum(and_m.get(ym, 0) for ym in months_range if ym[0] == cur_year)
+        if sum_cur_year_from_monthly != and_by_year.get(cur_year, 0):
+            and_by_year[cur_year] = sum_cur_year_from_monthly
+    # Stessa logica iOS anno corrente: usa somma da ios_m se disponibile, così coincide con grafico mensile
+    if (ios_m or {}) and months_range:
+        sum_ios_cur_year = sum(ios_m.get(ym, 0) for ym in months_range if ym[0] == cur_year)
+        if sum_ios_cur_year != ios_yearly_app.get(cur_year, 0):
+            ios_yearly_app = dict(ios_yearly_app)
+            ios_yearly_app[cur_year] = sum_ios_cur_year
+    # Unione anni: mostra tutti gli anni per cui c'è almeno un dato (iOS o Android)
+    years_all = sorted(set(ios_yearly_app.keys()) | set(and_by_year.keys()))
+
+    if len(years_all) >= 1:
+        buf_yearly = chart_yearly_grouped(ios_yearly_app, and_by_year, years_all)
+        story.append(RLImage(buf_yearly, width=14 * cm, height=5 * cm))
+        y_hdr = [Paragraph(h, th_s) for h in ["Anno", "iOS", "Android", "Totale"]]
+        y_rows = [y_hdr]
+        for yr in years_all:
+            iy = ios_yearly_app.get(yr, 0)
+            ay = and_by_year.get(yr, 0)
+            y_rows.append([
+                Paragraph(str(yr), td_s),
+                Paragraph(_fmt(iy), td_s),
+                Paragraph(_fmt(ay), td_s),
+                Paragraph(_fmt(iy + ay), td_s),
+            ])
+        y_tbl = Table(y_rows, colWidths=[3*cm, 3.5*cm, 3.5*cm, 3.5*cm])
+        y_tbl.setStyle(TableStyle([
+            ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor(C_PRIMARY)),
+            ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
+            ("GRID", (0, 0), (-1, -1), 0.5, colors.HexColor("#CCCCCC")),
+            ("TOPPADDING", (0, 0), (-1, -1), 5),
+            ("BOTTOMPADDING", (0, 0), (-1, -1), 5),
+            ("ALIGN", (0, 0), (-1, -1), "CENTER"),
+        ] + [("BACKGROUND", (0, i), (-1, i), colors.HexColor("#F5F7FA" if i % 2 == 1 else "#FFFFFF")) for i in range(1, len(y_rows))]))
+        story.append(Spacer(1, 0.3 * cm))
+        story.append(y_tbl)
+    else:
+        story.append(Paragraph(
+            "Nessun dato annuale disponibile (iOS da API YEARLY, Android da aggregazione mensile).",
+            note_s))
+
     story.append(PageBreak())
 
     # ════════════════════════════════════════════════════════
@@ -1531,6 +1649,31 @@ def genera_pdf_app(app_name, apple_id, package,
     ios_beta_loc = extra_cache.get("ios_betaAppLocalizations", {})
     ios_prerls   = extra_cache.get("ios_preReleaseVersions", {})
 
+    # ── Pre-calcolo rating (usato sia nell'info table che nel grafico) ──
+    rev_data      = ios_reviews.get("data") or []
+    _and_rev_key  = next((k for k in extra_cache if "androidpublisher_reviews" in k), None)
+    _and_revs_all = (extra_cache[_and_rev_key].get("items") or []) if _and_rev_key else []
+
+    _ios_avg = _and_avg = None
+    _ios_n   = _and_n   = 0
+    if rev_data:
+        _rs = [r.get("attributes", {}).get("rating", 0) for r in rev_data
+               if r.get("attributes", {}).get("rating")]
+        if _rs:
+            _ios_avg = sum(_rs) / len(_rs)
+            _ios_n   = len(_rs)
+    if _and_revs_all:
+        _rs2 = []
+        for _rv in _and_revs_all:
+            _c = _rv.get("comments") or []
+            if _c:
+                _r = (_c[0].get("userComment") or {}).get("starRating", 0)
+                if _r:
+                    _rs2.append(_r)
+        if _rs2:
+            _and_avg = sum(_rs2) / len(_rs2)
+            _and_n   = len(_rs2)
+
     # ── App Store Connect — scheda principale ───────────────
     asc_rows = []
     if apple_id:
@@ -1541,6 +1684,16 @@ def genera_pdf_app(app_name, apple_id, package,
                             ("Nome (ASC)", "name"), ("Locale primario", "primaryLocale")]:
             if ga.get(key):
                 asc_rows.append((label, ga[key]))
+        # Rating aggregato dall'App Store (campo averageUserRating nel record globale)
+        asc_store_avg   = ga.get("averageUserRating")
+        asc_store_count = ga.get("userRatingCount")
+        if asc_store_avg:
+            rating_label = f"{asc_store_avg:.1f} / 5"
+            if asc_store_count:
+                rating_label += f"  ({_fmt(int(asc_store_count))} voti totali)"
+            asc_rows.append(("Rating App Store", rating_label))
+        elif _ios_avg is not None:
+            asc_rows.append(("Rating medio (campione)", f"{_ios_avg:.1f} / 5  ({_ios_n} rec. in cache)"))
 
     infos_list = ios_infos.get("data") or []
     # Stato pubblicato (READY_FOR_SALE) e stato in lavorazione (PREPARE_FOR_SUBMISSION)
@@ -1683,29 +1836,7 @@ def genera_pdf_app(app_name, apple_id, package,
             story.append(Spacer(1, 0.4 * cm))
 
     # ── Distribuzione rating (iOS + Android) ───────────────
-    rev_data     = ios_reviews.get("data") or []
-    _and_rev_key = next((k for k in extra_cache if "androidpublisher_reviews" in k), None)
-    _and_revs_all = (extra_cache[_and_rev_key].get("items") or []) if _and_rev_key else []
-
     if rev_data or _and_revs_all:
-        # Calcola medie
-        _ios_avg = _and_avg = None
-        if rev_data:
-            _rs = [r.get("attributes", {}).get("rating", 0) for r in rev_data
-                   if r.get("attributes", {}).get("rating")]
-            if _rs:
-                _ios_avg = sum(_rs) / len(_rs)
-        if _and_revs_all:
-            _rs2 = []
-            for _rv in _and_revs_all:
-                _c = _rv.get("comments") or []
-                if _c:
-                    _r = (_c[0].get("userComment") or {}).get("starRating", 0)
-                    if _r:
-                        _rs2.append(_r)
-            if _rs2:
-                _and_avg = sum(_rs2) / len(_rs2)
-
         _parts = []
         if _ios_avg is not None:
             _parts.append(f"iOS {_ios_avg:.1f}/5 ({len(rev_data)} rec.)")
@@ -1748,6 +1879,9 @@ def genera_pdf_app(app_name, apple_id, package,
         and_anomalies = extra_cache.get("android_playreporting_anomalies", {})
         anom_list     = and_anomalies.get("items") or []
         and_rows.append(("Anomalie rilevate (cache)", str(len(anom_list))))
+
+        if _and_avg is not None:
+            and_rows.append(("Rating medio (campione)", f"{_and_avg:.1f} / 5  ({_and_n} rec. in cache)"))
 
         and_rev_key = _and_rev_key
         if and_rev_key:
@@ -1848,44 +1982,70 @@ def main():
     if not ios_entry and not android_entry:
         return
 
+    android_name = android_entry.get("name", display_name) if android_entry else display_name
     print(f"App: '{display_name}'")
     if apple_id:
         print(f"  iOS → Apple ID: {apple_id}, "
               f"bundle: {(ios_entry or {}).get('bundle_id', '?')}")
     if package:
-        print(f"  Android → package: {package}")
+        label = f"  Android → package: {package}"
+        if android_name != display_name:
+            label += f"  (nome Android: '{android_name}')"
+        print(label)
 
     # 2. Definisci periodo
-    months_range = get_months_range(args.months)
+    requested_months = max(1, int(args.months))
+    effective_months = requested_months
+    if apple_id and requested_months > IOS_MONTHLY_REPORT_MAX_MONTHS:
+        # Uniforma iOS/Android sulla stessa finestra temporale quando iOS non espone più storico mensile.
+        effective_months = IOS_MONTHLY_REPORT_MAX_MONTHS
+        print(
+            f"\nNota: i report iOS MONTHLY disponibili via API coprono la finestra recente; "
+            f"uniformo i dati a {effective_months} mesi anche per Android."
+        )
+
+    months_range = get_months_range(effective_months)
     quarters     = get_quarters(N_QUARTERS)
     print(f"\nPeriodo: {month_label(*months_range[0])} – "
-          f"{month_label(*months_range[-1])} ({args.months} mesi)")
+          f"{month_label(*months_range[-1])} ({len(months_range)} mesi)")
     print(f"Quarter: {', '.join(l for _, _, _, l in quarters)}")
 
-    # 3. Scarica dati mensili iOS
+    # 3. Scarica dati mensili iOS e annuali iOS (per grafico anni comuni)
     ios_m = {}
+    ios_yearly = {}  # {apple_id_str: {year: count}}
     if apple_id:
         print("\niOS Sales Reports...", end=" ", flush=True)
         try:
             token  = get_asc_token()
-            vendor = ASC.get("vendor_number", "").strip()
-            if vendor:
-                ios_m = fetch_monthly_ios(apple_id, token, vendor, months_range)
+            vendors = _resolve_vendor_numbers()
+            if vendors:
+                ios_m = fetch_monthly_ios(apple_id, token, vendors, months_range)
                 print(f"  {_fmt(sum(ios_m.values()))} download, "
                       f"{len(ios_m)} mesi con dati")
+                # Dati annuali da API (copertura multi-anno per grafico aggregato, es. dal 2022)
+                now = datetime.now()
+                years_range = list(range(now.year - IOS_YEARLY_YEARS_BACK, now.year + 1))
+                ios_yearly = fetch_ios_downloads_by_year(token, vendors, years_range)
             else:
-                print("vendor_number non configurato")
+                print("vendor_number/vendor_numbers non configurato")
         except Exception as e:
             print(f"errore: {e}")
 
-    # 4. Scarica dati mensili Android
+    # 4. Scarica dati Android: storico multi-anno per grafico annuale; ultimi 12 mesi per il report
     and_m = {}
+    and_by_year_android = {}
     if package:
         print("Android GCS...", end=" ", flush=True)
         try:
-            and_m = fetch_monthly_android(package, display_name, months_range)
-            print(f"  {_fmt(sum(and_m.values()))} installazioni, "
-                  f"{len(and_m)} mesi con dati")
+            months_yearly = get_months_range(ANDROID_YEARLY_MONTHS)
+            and_m_yearly = fetch_monthly_android(package, display_name, months_yearly)
+            for (y, m), v in (and_m_yearly or {}).items():
+                and_by_year_android[y] = and_by_year_android.get(y, 0) + v
+            # Per grafici mensili/quarter usiamo solo gli ultimi 12 mesi (allineati a iOS)
+            and_m = {(y, m): v for (y, m), v in (and_m_yearly or {}).items()
+                     if (y, m) in months_range}
+            print(f"  {_fmt(sum(and_m.values()))} installazioni (12 mesi), "
+                  f"storico {len(and_by_year_android)} anni per grafico annuale")
         except Exception as e:
             print(f"errore: {e}")
 
@@ -1895,14 +2055,14 @@ def main():
     # 5. Fetch dati extra (API + Analytics) se non in cache
     print("\nFetch dati extra (API + Analytics)...", end=" ", flush=True)
     try:
-        fetch_app_extra_data(apple_id, display_name, package)
+        fetch_app_extra_data(apple_id, display_name, package, android_name=android_name)
         print("OK")
     except Exception as e:
         print(f"parziale: {e}")
 
     # 6. Carica tutti i dati extra dalla cache
     print("Caricamento dati extra da cache...", end=" ", flush=True)
-    extra_cache = load_extra_cache(display_name, apple_id)
+    extra_cache = load_extra_cache(display_name, apple_id, android_name=android_name)
     print(f"{len(extra_cache)} sezioni: {', '.join(extra_cache) or 'nessuna'}")
 
     # 7. Genera PDF
@@ -1921,6 +2081,8 @@ def main():
         and_m        = and_m,
         months_range = months_range,
         quarters     = quarters,
+        ios_yearly   = ios_yearly,
+        and_by_year_android = and_by_year_android,
         extra_cache  = extra_cache,
         output_path  = output,
     )
