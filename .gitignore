@@ -4,3 +4,4 @@ cache/*
 credentials/*
 !credentials/.gitkeep
 
+__pycache__/
