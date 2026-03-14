@@ -20,6 +20,7 @@ Covers:
 - Google auth+fetch: _get_google_access_token, _fetch_google_paginated
 - Android extra: _fetch_android_publisher_extra_for_package,
                  _fetch_android_reporting_extra_for_package, fetch_google_extra_data
+- OpenAI: fetch_analysis (analisi su dati download/installazioni)
 """
 
 import jwt
@@ -162,6 +163,8 @@ N_QUARTERS = 4
 FETCH_EXTRA_APIS = True
 # TTL cache endpoint extra API raw (ore). Evita riscarichi inutili.
 EXTRA_API_CACHE_TTL_HOURS = 24
+# Path chiave OpenAI (come ASC key_file: relativo a cwd). Prima riga = API key.
+OPENAI_API_KEY_FILE = "credentials/openai_api_key.txt"
 
 # ═══════════════════════════════════════════════════════════
 # COSTANTI DI STILE
@@ -536,8 +539,22 @@ def _gplay_api_local_path(package, endpoint_name, app_name=None):
 # FETCH APP STORE CONNECT
 # ═══════════════════════════════════════════════════════════
 
+def get_openai_api_key():
+    """Restituisce la chiave OpenAI: prima dal file (OPENAI_API_KEY_FILE), poi da OPENAI_API_KEY (env)."""
+    path = OPENAI_API_KEY_FILE
+    if os.path.isfile(path):
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                key = (f.readline() or "").strip()
+            if key:
+                return key
+        except Exception:
+            pass
+    return (os.environ.get("OPENAI_API_KEY") or "").strip()
+
+
 def get_asc_token():
-    with open(ASC["key_file"], "r") as f:
+    with open(ASC["key_file"], "r", encoding="utf-8") as f:
         private_key = f.read()
     return jwt.encode(
         payload={
@@ -1562,3 +1579,62 @@ def discover_android_apps_only():
             "downloads": {},
         }
     return results
+
+
+# ═══════════════════════════════════════════════════════════
+# ANALISI (OpenAI)
+# ═══════════════════════════════════════════════════════════
+
+def fetch_analysis(api_key, summary_text, model="gpt-4o-mini", max_tokens=2048):
+    """
+    Chiama l'API OpenAI per un'analisi sui dati dell'app.
+    Restituisce (testo_analisi, None) in caso di successo, (None, messaggio_errore) in caso di fallimento.
+    """
+    if not (api_key or "").strip():
+        return None, "OPENAI_API_KEY assente o vuota"
+    prompt = f"""Sei un analista di dati di app mobile e un grande esperto di escursionismo. Analizza tutti i dati a disposizione su un'app mobile (iOS e Android): download/installazioni, profilo app, versioni, recensioni, analytics, anomalie.
+Sintetizza in 6-8 paragrafi di lunghezza media: trend dei download, punti di forza (rating, engagement, sorgenti traffico), rischi (recensioni negative, anomalie) e una conclusione operativa analizza tutti i dati che ti vengono forniti l'ultimo paragrafo della tua analisi è una tua conclusione libera fedele ai dati e alle tue mansioni. Sii analitico e dettagliato.
+Rispondi solo in italiano, in tono professionale ma diretto.
+Non inventare numeri: usa solo i dati forniti sotto.
+- Se nei dati c'è "ATTENZIONE: il mese di ... è in corso (dati parziali)", ignora quel mese per i trend e non descriverlo come calo o picco conclusivo.
+- Usa obbligatoriamente la sezione "ALTRI DATI A DISPOSIZIONE" quando presente: recensioni, versioni, anomalie Play, profilo app, ecc. per arricchire punti di forza e rischi.
+
+Dati:
+{summary_text}
+"""
+    try:
+        r = requests.post(
+            "https://api.openai.com/v1/chat/completions",
+            headers={
+                "Authorization": f"Bearer {api_key.strip()}",
+                "Content-Type": "application/json",
+            },
+            json={
+                "model": model,
+                "messages": [{"role": "user", "content": prompt}],
+                "max_tokens": max_tokens,
+                "temperature": 0.4,
+            },
+            timeout=60,
+        )
+        if not r.ok:
+            try:
+                err_body = r.json()
+                err_msg = err_body.get("error", {}).get("message", r.text[:200])
+            except Exception:
+                err_msg = r.text[:200] if r.text else f"HTTP {r.status_code}"
+            return None, f"OpenAI API {r.status_code}: {err_msg}"
+        data = r.json()
+        choice = (data.get("choices") or [None])[0]
+        if not choice:
+            return None, "OpenAI: risposta senza choices"
+        content = (choice.get("message") or {}).get("content", "").strip()
+        if not content:
+            return None, "OpenAI: contenuto vuoto"
+        return content, None
+    except requests.exceptions.Timeout:
+        return None, "OpenAI: timeout"
+    except requests.exceptions.RequestException as e:
+        return None, f"OpenAI: {type(e).__name__} — {str(e)[:150]}"
+    except Exception as e:
+        return None, f"OpenAI: {type(e).__name__} — {str(e)[:150]}"

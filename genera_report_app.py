@@ -13,11 +13,13 @@ Genera un report PDF dettagliato per una singola app:
   - Metriche di crescita: MoM%, QoQ%, YoY%
   - Curva cumulativa e mese migliore/peggiore
   - Tabella dettaglio mensile completa
+  - Analisi (OpenAI, opzionale): chiave in OPENAI_API_KEY o in credentials/openai_api_key.txt
   - Profilo app: info da App Store Connect + Google Play cache
 
 File necessari nella sottocartella ./credentials:
-    - credentials/AuthKey_Y28CRPWQBW.p8
+    -     credentials/AuthKey_Y28CRPWQBW.p8
     - credentials/ethereal-aria-490012-g1-6ed974f9a433.json
+    - (opzionale) credentials/openai_api_key.txt — prima riga = API key OpenAI per Analisi
 """
 
 import argparse
@@ -42,7 +44,9 @@ from store_api import (
     C_PRIMARY, C_ACCENT, C_SUCCESS, C_WARNING, C_NEUTRAL, C_LIGHT,
     get_quarters,
     get_asc_token,
+    get_openai_api_key,
     fetch_ios_downloads_by_year,
+    fetch_analysis,
     _app_folder_name,
     _csv_local_path,
     _ios_sales_local_path,
@@ -461,6 +465,118 @@ def load_extra_cache(app_name, apple_id=None, android_name=None):
                 break
 
     return extra
+
+
+# ═══════════════════════════════════════════════════════════
+# ANALISI (OpenAI)
+# ═══════════════════════════════════════════════════════════
+
+def _serialize_extra_cache_for_analysis(extra_cache, max_chars=28000):
+    """Serializza tutto extra_cache in testo per il prompt di analisi; priorità a recensioni, anomalie, profilo."""
+    if not extra_cache:
+        return ""
+    try:
+        # Ordine: prima recensioni e anomalie (più utili per l'analisi), poi profilo/versioni, resto
+        def _priority(k):
+            klo = k.lower()
+            if "review" in klo or "recension" in klo:
+                return 0
+            if "anomal" in klo:
+                return 1
+            if "appinfo" in klo or "global_record" in klo:
+                return 2
+            if "version" in klo or "analytics" in klo:
+                return 3
+            return 4
+        ordered = dict(sorted(extra_cache.items(), key=lambda x: (_priority(x[0]), x[0])))
+
+        def _sanitize(obj, depth=0):
+            if depth > 10:
+                return "<nested>"
+            if isinstance(obj, dict):
+                return {k: _sanitize(v, depth + 1) for k, v in obj.items()
+                        if k not in ("fetched_at", "result")}
+            if isinstance(obj, list):
+                return [_sanitize(x, depth + 1) for x in obj[:80]]  # più elementi per liste (recensioni, ecc.)
+            return obj
+
+        out = json.dumps(_sanitize(ordered), indent=2, ensure_ascii=False, default=str)
+        if len(out) > max_chars:
+            out = out[:max_chars] + "\n... (dati troncati per lunghezza)"
+        return out
+    except Exception:
+        return str(extra_cache)[:max_chars]
+
+
+def _build_data_summary_for_analysis(app_name, ios_m, and_m, months_range, quarters,
+                                    ios_yearly_app, and_by_year, extra_cache=None):
+    """Costruisce un riepilogo con tutti i dati a disposizione per il prompt di analisi (download + extra)."""
+    total_ios = sum(ios_m.values()) if ios_m else 0
+    total_and = sum(and_m.values()) if and_m else 0
+    total = total_ios + total_and
+    ios_pct = (total_ios / total * 100) if total else 0
+    and_pct = (total_and / total * 100) if total else 0
+
+    now = datetime.now()
+    ref_date_str = f"{now.day} {month_label(now.year, now.month)}"
+    last_ym = months_range[-1] if months_range else (now.year, now.month)
+    mese_corrente_parziale = (last_ym[0], last_ym[1]) == (now.year, now.month)
+
+    lines = [
+        "=== CONTESTO ===",
+        f"Data di riferimento: {ref_date_str}.",
+        "=== DOWNLOAD / INSTALLAZIONI ===",
+        f"App: {app_name}",
+        f"Periodo: {month_label(*months_range[0])} – {month_label(*months_range[-1])} ({len(months_range)} mesi).",
+    ]
+    if mese_corrente_parziale:
+        lines.append(f"ATTENZIONE: il mese di {month_label(*last_ym)} è in corso (dati parziali). Non interpretarlo come trend né come 'calo' conclusivo.")
+    lines.extend([
+        f"Totale nel periodo: {_fmt(total)} (iOS: {_fmt(total_ios)}, {ios_pct:.0f}%; Android: {_fmt(total_and)}, {and_pct:.0f}%).",
+        "",
+        "Dettaglio mensile:",
+    ])
+    for ym in months_range:
+        i = ios_m.get(ym, 0)
+        a = and_m.get(ym, 0)
+        t = i + a
+        lines.append(f"  {month_label(*ym)}: iOS {_fmt(i)}, Android {_fmt(a)}, totale {_fmt(t)}")
+
+    q_labels = [l for _, _, _, l in quarters]
+    q_ios = monthly_to_quarterly(ios_m, quarters)
+    q_and = monthly_to_quarterly(and_m, quarters)
+    lines.append("")
+    lines.append("Riepilogo per quarter:")
+    for lbl in q_labels:
+        iq = q_ios.get(lbl, 0)
+        aq = q_and.get(lbl, 0)
+        tq = iq + aq
+        lines.append(f"  {lbl}: totale {_fmt(tq)} (iOS {_fmt(iq)}, Android {_fmt(aq)}).")
+
+    if ios_yearly_app or and_by_year:
+        years = sorted(set((ios_yearly_app or {}).keys()) | set((and_by_year or {}).keys()))
+        lines.append("")
+        lines.append("Riepilogo per anno:")
+        for yr in years:
+            iy = (ios_yearly_app or {}).get(yr, 0)
+            ay = (and_by_year or {}).get(yr, 0)
+            lines.append(f"  Anno {yr}: iOS {_fmt(iy)}, Android {_fmt(ay)}, totale {_fmt(iy + ay)}.")
+
+    if extra_cache:
+        lines.append("")
+        lines.append("=== ALTRI DATI A DISPOSIZIONE (profilo app, versioni, recensioni, analytics, anomalie) ===")
+        lines.append(_serialize_extra_cache_for_analysis(extra_cache))
+
+    return "\n".join(lines)
+
+
+def _escape_for_reportlab(text):
+    """Escape caratteri per uso sicuro in ReportLab Paragraph (accetta HTML limitato)."""
+    if not text:
+        return ""
+    s = str(text)
+    s = s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+    return s.replace("\n\n", "<br/><br/>").replace("\n", "<br/>")
 
 
 # ═══════════════════════════════════════════════════════════
@@ -932,7 +1048,8 @@ def chart_traffic_sources(discovery_data):
 
 def genera_pdf_app(app_name, apple_id, package,
                    ios_m, and_m, months_range, quarters,
-                   ios_yearly=None, and_by_year_android=None, extra_cache=None, output_path=None):
+                   ios_yearly=None, and_by_year_android=None, analysis=None,
+                   extra_cache=None, output_path=None):
 
     from reportlab.lib.pagesizes import A4
     from reportlab.lib import colors
@@ -1600,6 +1717,26 @@ def genera_pdf_app(app_name, apple_id, package,
         ))
 
     # ════════════════════════════════════════════════════════
+    # PAG 5b: ANALISI (OpenAI)
+    # ════════════════════════════════════════════════════════
+    story.append(PageBreak())
+    story.append(Paragraph("Analisi", h1_s))
+    story.append(HRFlowable(width="100%", thickness=1.5, color=colors.HexColor(C_ACCENT)))
+    story.append(Spacer(1, 0.3 * cm))
+    if analysis and (analysis := (analysis or "").strip()):
+        safe_text = _escape_for_reportlab(analysis)
+        story.append(Paragraph(safe_text, body_s))
+        story.append(Spacer(1, 0.3 * cm))
+        story.append(Paragraph("Fonte: analisi generata da OpenAI (modello chat) su dati del report.", note_s))
+    else:
+        story.append(Paragraph(
+            "Analisi non disponibile. Per generarla imposta la chiave API OpenAI in "
+            "<i>credentials/openai_api_key.txt</i> (prima riga) o nella variabile d'ambiente OPENAI_API_KEY, "
+            "poi rigenera il report.",
+            body_s,
+        ))
+
+    # ════════════════════════════════════════════════════════
     # PAG 6: PROFILO APP
     # ════════════════════════════════════════════════════════
     story.append(Paragraph("Profilo App", h1_s))
@@ -2065,7 +2202,31 @@ def main():
     extra_cache = load_extra_cache(display_name, apple_id, android_name=android_name)
     print(f"{len(extra_cache)} sezioni: {', '.join(extra_cache) or 'nessuna'}")
 
-    # 7. Genera PDF
+    # 7. Analisi (OpenAI): usa tutti i dati a disposizione (download + extra_cache)
+    analysis = None
+    api_key = get_openai_api_key()
+    if api_key:
+        ios_yearly_app = (ios_yearly or {}).get(str(apple_id), {}) if apple_id else {}
+        and_by_year = dict(and_by_year_android) if and_by_year_android else {}
+        if not and_by_year and and_m:
+            for (y, m), v in and_m.items():
+                and_by_year[y] = and_by_year.get(y, 0) + v
+        summary = _build_data_summary_for_analysis(
+            display_name, ios_m, and_m, months_range, quarters,
+            ios_yearly_app, and_by_year, extra_cache=extra_cache,
+        )
+        print("Analisi (OpenAI)...", end=" ", flush=True)
+        analysis, analysis_err = fetch_analysis(api_key, summary)
+        if analysis:
+            print("OK")
+        else:
+            print("non disponibile")
+            if analysis_err:
+                print(f"   Errore: {analysis_err}")
+    else:
+        print("\nAnalisi: chiave OpenAI non impostata (env OPENAI_API_KEY o file credentials/openai_api_key.txt)")
+
+    # 8. Genera PDF
     if args.output:
         output = args.output
     else:
@@ -2083,6 +2244,7 @@ def main():
         quarters     = quarters,
         ios_yearly   = ios_yearly,
         and_by_year_android = and_by_year_android,
+        analysis     = analysis,
         extra_cache  = extra_cache,
         output_path  = output,
     )
