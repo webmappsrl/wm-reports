@@ -2089,6 +2089,49 @@ def genera_pdf_app(app_name, apple_id, package,
 # MAIN
 # ═══════════════════════════════════════════════════════════
 
+def find_app_by_bundle_id(bundle_id, display_name):
+    """
+    Risolve apple_id direttamente dall'ASC API tramite bundle_id.
+    Non richiede data_cache.json — autonomo da genera_report.py.
+    Returns: (apple_id | None, package, ios_entry, android_entry, display_name)
+    """
+    apple_id  = None
+    ios_entry = None
+
+    try:
+        token   = get_asc_token()
+        headers = {"Authorization": f"Bearer {token}"}
+        r = requests.get(
+            "https://api.appstoreconnect.apple.com/v1/apps",
+            headers=headers,
+            params={"filter[bundleId]": bundle_id, "fields[apps]": "name,bundleId"},
+            timeout=15,
+        )
+        if r.ok:
+            data = r.json().get("data", [])
+            if data:
+                app_data  = data[0]
+                apple_id  = app_data["id"]
+                ios_entry = {
+                    "name":      app_data["attributes"].get("name", display_name),
+                    "bundle_id": bundle_id,
+                }
+                print(f"  iOS → Apple ID: {apple_id}, bundle: {bundle_id}")
+            else:
+                print(f"  iOS → bundle '{bundle_id}' non trovato su ASC")
+        else:
+            print(f"  iOS → ASC lookup fallito ({r.status_code})")
+    except Exception as e:
+        print(f"  iOS lookup KO: {e}")
+
+    # Android: il bundle_id coincide di norma con il package name
+    package       = bundle_id
+    android_entry = {"name": display_name, "package": package}
+    print(f"  Android → package: {package}")
+
+    return apple_id, package, ios_entry, android_entry, display_name
+
+
 def parse_args():
     p = argparse.ArgumentParser(
         description="Webmapp Per-App Detailed Download Report",
@@ -2096,12 +2139,15 @@ def parse_args():
         epilog="""
 Esempi:
   %(prog)s --app "Mappa Digitale Sentiero Italia"
+  %(prog)s --bundle-id it.webmapp.cammini --app "Cammini di Italia"
   %(prog)s --app "Cammini" --months 48
   %(prog)s --app "FIE Maps" --output pdf/fie_report.pdf
         """
     )
-    p.add_argument("--app",    required=True,
-                   help="Nome dell'app (case-insensitive, fuzzy match)")
+    p.add_argument("--app",       required=True,
+                   help="Nome display dell'app (usato nel PDF e come fallback per il fuzzy match)")
+    p.add_argument("--bundle-id", dest="bundle_id", default=None,
+                   help="Bundle ID / package (es. it.webmapp.cammini). Se fornito, bypassa data_cache.json")
     p.add_argument("--months", type=int, default=DEFAULT_MONTHS,
                    help=f"Mesi di storia da analizzare (default: {DEFAULT_MONTHS})")
     p.add_argument("--output", help="Percorso PDF output (default: pdf/auto)")
@@ -2114,8 +2160,15 @@ def main():
     print("=" * 50)
 
     # 1. Trova app
-    print(f"\nRicerca: '{args.app}'...")
-    apple_id, package, ios_entry, android_entry, display_name = find_app(args.app)
+    if args.bundle_id:
+        print(f"\nLookup diretto: bundle_id='{args.bundle_id}', nome='{args.app}'")
+        apple_id, package, ios_entry, android_entry, display_name = find_app_by_bundle_id(
+            args.bundle_id, args.app
+        )
+    else:
+        print(f"\nRicerca: '{args.app}'...")
+        apple_id, package, ios_entry, android_entry, display_name = find_app(args.app)
+
     if not ios_entry and not android_entry:
         return
 
