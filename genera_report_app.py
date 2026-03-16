@@ -2097,14 +2097,14 @@ def parse_args():
 Esempi:
   %(prog)s --app "Mappa Digitale Sentiero Italia"
   %(prog)s --app "Cammini" --months 48
-  %(prog)s --app "FIE Maps" --output fie_report.pdf
+  %(prog)s --app "FIE Maps" --output pdf/fie_report.pdf
         """
     )
     p.add_argument("--app",    required=True,
                    help="Nome dell'app (case-insensitive, fuzzy match)")
     p.add_argument("--months", type=int, default=DEFAULT_MONTHS,
                    help=f"Mesi di storia da analizzare (default: {DEFAULT_MONTHS})")
-    p.add_argument("--output", help="Percorso PDF output (default: auto)")
+    p.add_argument("--output", help="Percorso PDF output (default: pdf/auto)")
     return p.parse_args()
 
 
@@ -2230,8 +2230,15 @@ def main():
     if args.output:
         output = args.output
     else:
-        safe   = _safe_name(display_name)
-        output = f"webmapp_report_app_{safe}_{datetime.now().strftime('%Y-%m')}.pdf"
+        safe = _safe_name(display_name)
+        output_dir = "pdf"
+        output = os.path.join(
+            output_dir,
+            f"webmapp_report_app_{safe}_{datetime.now().strftime('%Y-%m')}.pdf",
+        )
+
+    output_parent = os.path.dirname(output) or "."
+    os.makedirs(output_parent, exist_ok=True)
 
     print(f"\nGenerazione PDF: {output}...")
     genera_pdf_app(

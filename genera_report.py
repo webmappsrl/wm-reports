@@ -680,7 +680,12 @@ if __name__ == "__main__":
     if args.only_apis:
         print("\nFatto! Modalità --only-apis completata.")
     else:
-        output = f"webmapp_report_{datetime.now().strftime('%Y-%m')}.pdf"
+        output_dir = "pdf"
+        os.makedirs(output_dir, exist_ok=True)
+        output = os.path.join(
+            output_dir,
+            f"webmapp_report_{datetime.now().strftime('%Y-%m')}.pdf",
+        )
         print("\n📄 Generazione PDF...")
         genera_pdf(ios_data, android_data, quarters, output)
         print("\nFatto! Apri il file:", output)
